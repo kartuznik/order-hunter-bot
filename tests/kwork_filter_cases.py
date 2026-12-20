@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
 import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -103,7 +102,8 @@ def test_low_score_is_rejected() -> None:
 
 def test_red_still_wins() -> None:
     expect(card("Сайт на react", "и python"), REASON_RED)
-    expect(card("Бот на n8n", "и python api"), REASON_RED)
+    expect(card("Бот на n8n", "и python api"), REASON_ACCEPT)
+    expect(card("Скрипт на n8n, либо любой другой ЯП"), REASON_LOW)
     expect(card("Нейросеть для текстов", "python"), REASON_ACCEPT)
     expect(card("Python, москва", "только этот город"), REASON_RED)
     expect(card("Нужен middle+ python", "в команду"), REASON_RED)
@@ -146,11 +146,18 @@ def test_telegram_family_is_counted_once() -> None:
     expect(card(title), REASON_LOW)
 
 
-def test_video_mobile_and_mini_app_are_red() -> None:
-    mini = card("Доработка Mini Apps")
+def test_mini_app_is_gray_not_red() -> None:
+    expect(card("Telegram Mini App для бота на Python"), REASON_GRAY, gray=True)
+    expect(card("Доработать VK mini app", "бэкенд на python, бот"), REASON_GRAY, gray=True)
+    expect(card("TMA для телеграм бота", "python aiogram"), REASON_GRAY, gray=True)
+    assert _matched_red("доработка mini apps") is None
+    expect(card("Создание VK Mini App"), REASON_LOW)
+    expect(card("Доработка Mini Apps"), REASON_LOW)
+
+
+def test_video_and_mobile_are_red() -> None:
     mobile = card("Разработка мобильного приложения")
     montage = card("Монтаж YouTube роликов + AI сцены")
-    expect(mini, REASON_RED)
     expect(mobile, REASON_RED)
     expect(montage, REASON_RED)
     assert decide_card(montage, title_repeat=False).matched_red == "монтаж"
@@ -245,6 +252,6 @@ def test_title_repeat_window() -> None:
         storage.remember_title(digest)
         assert storage.title_seen_within(digest, 7) is True
         old = (datetime.now(tz=UTC) - timedelta(days=8)).isoformat()
-        with sqlite3.connect(Path(tmp) / "orders.db") as conn:
+        with storage._connect() as conn, conn:
             conn.execute("UPDATE title_hashes SET seen_at = ?", (old,))
         assert storage.title_seen_within(digest, 7) is False

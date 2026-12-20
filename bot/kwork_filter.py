@@ -137,6 +137,7 @@ def decide_card(
     blacklist_patterns: tuple[str, ...] = (),
     score_penalty: int = 0,
     extra_red: tuple[str, ...] = (),
+    extra_green: dict[str, int] | None = None,
     budget_drop_rub: int | None = None,
 ) -> FilterDecision:
     del title_repeat, score_penalty, budget_drop_rub
@@ -145,10 +146,12 @@ def decide_card(
         return FilterDecision(False, REASON_BLACKLIST, matched_red=blocked)
 
     text = _normalize(f"{card.title}\n{card.description}")
-    hits = _green_hits(card.title, card.description)
+    hits = _green_hits(card.title, card.description, extra_green)
     score = sum(weight for _, weight in hits)
     matched_green = ", ".join(term for term, _ in hits)
-    matched_red = _matched_red(text, extra_red)
+    # Dynamic entries are already stems. Stemming twice changes e.g. «текстов» to «текст».
+    title_stems = content_stems(card.title) if extra_red else set()
+    matched_red = next((s for s in extra_red if s in title_stems), None) or _matched_red(text)
 
     def decision(accept: bool, reason: str, *, gray: bool = False, red: str = "") -> FilterDecision:
         return FilterDecision(
@@ -176,12 +179,13 @@ def calculate_green_score(title: str, description: str) -> int:
     return sum(weight for _, weight in _green_hits(title, description))
 
 
-def _green_hits(title: str, description: str) -> list[tuple[str, int]]:
+def _green_hits(title: str, description: str, extra_green: dict[str, int] | None = None) -> list[tuple[str, int]]:
     text = _normalize(f"{title}\n{description}")
     stems = [_stem_token(token) for token in _TOKEN_RE.findall(text)]
     hits: list[tuple[str, int]] = []
     family_counted = False
-    for term, weight in GREEN_WEIGHTS.items():
+    weights = {**extra_green, **GREEN_WEIGHTS} if extra_green else GREEN_WEIGHTS
+    for term, weight in weights.items():
         if not _weight_term_matches(text, stems, term):
             continue
         if term in _TELEGRAM_FAMILY:
@@ -218,9 +222,9 @@ def _weight_term_matches(text: str, stems: list[str], term: str) -> bool:
     return any(stems[index : index + width] == wanted for index in range(len(stems) - width + 1))
 
 
-def _matched_red(text: str, extra: tuple[str, ...] = ()) -> str | None:
+def _matched_red(text: str) -> str | None:
     stems = [_stem_token(token) for token in _TOKEN_RE.findall(text)]
-    for term in extra + RED_KEYWORDS:
+    for term in RED_KEYWORDS:
         if _weight_term_matches(text, stems, term):
             return term
     if _has(text, "москва") and _REMOTE_RE.search(text) is None:

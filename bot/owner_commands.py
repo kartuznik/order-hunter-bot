@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -13,6 +14,8 @@ from bot.models import OrderCard
 from bot.run_control import RunControl
 from bot.suggestions import apply_suggestion, decline_suggestion, refresh_suggestions, suggestion_lines
 
+REFRESH_TIMES = (time(10, 0), time(20, 0))
+REFRESH_SLOT_KEY = "suggestions_slot"
 FEEDBACK_WINDOW = timedelta(days=30)
 PARK_DAYS = 7
 JUNK_VOTES = 3
@@ -46,6 +49,25 @@ COMMANDS = {
     "/suggestions",
     "/rejected_stats",
 }
+
+
+def moscow_tz() -> tzinfo:
+    try:
+        return ZoneInfo("Europe/Moscow")
+    except ZoneInfoNotFoundError:
+        # Moscow has stayed on UTC+3 without DST since 2014.
+        return timezone(timedelta(hours=3), "MSK")
+
+
+def latest_refresh_slot(now: datetime, tz: tzinfo | None = None) -> datetime:
+    zone = tz or moscow_tz()
+    current = (now if now.tzinfo is not None else now.replace(tzinfo=UTC)).astimezone(zone)
+    for day in (current.date(), current.date() - timedelta(days=1)):
+        for moment in sorted(REFRESH_TIMES, reverse=True):
+            slot = datetime.combine(day, moment, tzinfo=zone)
+            if slot <= current:
+                return slot.astimezone(UTC)
+    raise AssertionError("unreachable: yesterday's last slot is always in the past")
 
 
 def command_name(text: str) -> str | None:
@@ -112,14 +134,33 @@ def suggestion_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
     )
 
 
+RUN_STATUS_LABELS = {
+    "sent": "отправлено",
+    "no_new": "новых нет",
+    "source_failed": "сбой источника",
+    "auth_failed": "ошибка авторизации",
+}
+
+
+def _run_header(row: dict, label: str) -> str:
+    lines = [f"{label} {row['started_at']}"]
+    status = RUN_STATUS_LABELS.get(row.get("status") or "")
+    if status:
+        lines.append(f"статус: {status}")
+    if "polls_24h" in row:
+        lines.append(f"опросов за 24 ч: {row['polls_24h']} (со сбоем: {row.get('failed_24h', 0)})")
+    return "\n".join(lines)
+
+
 def format_source_run(row: dict) -> str:
     label = "Kwork" if row["source"] == "kwork" else "Почта"
+    header = _run_header(row, label)
     if row["auth_error"]:
         reason = "отказ авторизации" if row["auth_error"] == "auth" else row["auth_error"]
-        return f"{label} {row['started_at']}\nпрогон не состоялся: {reason}."
+        return f"{header}\nпрогон не состоялся: {reason}."
     reasons = row["reasons"]
     return (
-        f"{label} {row['started_at']}\n"
+        f"{header}\n"
         f"найдено: {row['found']}\n"
         f"дошло до владельца: {row['new_sent']}\n"
         f"отсеяно красным списком: {int(reasons.get('blocked_by_red_list', 0))}\n"
@@ -330,7 +371,18 @@ class OwnerCommands:
     def suggestions(self) -> str:
         return format_suggestions(self.storage)
 
+    def refresh_daily(self, now: datetime) -> bool:
+        """Refresh at 10:00 and 20:00 Moscow time; missed slots collapse into one refresh."""
+        slot = latest_refresh_slot(now).isoformat(timespec="seconds")
+        done = self.storage.get_notice(REFRESH_SLOT_KEY)
+        if done is not None and done >= slot:
+            return False
+        refresh_suggestions(self.storage, now=now)
+        self.storage.set_notice(REFRESH_SLOT_KEY, slot)
+        return True
+
     def suggestion_markups(self) -> list[tuple[str, InlineKeyboardMarkup]]:
+        refresh_suggestions(self.storage, now=datetime.now(UTC))
         return [(text, suggestion_keyboard(suggestion_id)) for suggestion_id, text in suggestion_lines(self.storage)]
 
     def handle_callback(self, data: str, *, now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup | None]:

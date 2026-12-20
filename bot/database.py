@@ -6,10 +6,66 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+SQLITE_HEADER = b"SQLite format 3\x00"
+RED_REJECTION_DAYS = 90
+OUTBOX_GIVE_UP_ATTEMPTS = 20
+
+
+class DatabaseFileError(RuntimeError):
+    pass
+
+
+def run_status(*, auth_error: str, found: int, new_sent: int) -> str:
+    """auth_failed / source_failed: the source did not answer; no_new: it answered, nothing to send."""
+    if auth_error in {"auth", "missing"}:
+        return "auth_failed"
+    if auth_error:
+        return "source_failed"
+    if new_sent > 0:
+        return "sent"
+    return "no_new"
+
+
+def check_database_file(db_path: Path, *, deep: bool = False) -> None:
+    """A missing file may be created; an empty or foreign file must never be silently replaced."""
+    path = Path(db_path)
+    if not path.exists():
+        return
+    size = path.stat().st_size
+    if size == 0:
+        raise DatabaseFileError(
+            f"Файл базы {path.name} пустой (0 байт). Бот остановлен, чтобы не создать новую базу "
+            "поверх старой. Восстанови базу из резервной копии или удали пустой файл сознательно."
+        )
+    with open(path, "rb") as handle:
+        header = handle.read(len(SQLITE_HEADER))
+    if header != SQLITE_HEADER:
+        raise DatabaseFileError(
+            f"Файл базы {path.name} не похож на SQLite ({size} байт). Бот остановлен; "
+            "восстанови базу из резервной копии."
+        )
+    if not deep:
+        return
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as error:
+        raise DatabaseFileError(
+            f"Файл базы {path.name} не открывается: {type(error).__name__}. Бот остановлен."
+        ) from error
+    if row is None or str(row[0]).lower() != "ok":
+        raise DatabaseFileError(
+            f"Файл базы {path.name} повреждён (quick_check: {row[0] if row else 'нет ответа'}). Бот остановлен."
+        )
+
 
 class SeenStorage:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
+        check_database_file(db_path)
         self._ensure_schema()
 
     @contextmanager
@@ -85,6 +141,14 @@ class SeenStorage:
                     reasons_json TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS order_run_hours (
+                    hour TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    polls INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (hour, source)
+                );
+
                 CREATE TABLE IF NOT EXISTS rejected_orders (
                     order_id TEXT NOT NULL,
                     reason TEXT NOT NULL,
@@ -154,6 +218,19 @@ class SeenStorage:
                     suggestion_id INTEGER,
                     added_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS order_title_red (
+                    word TEXT PRIMARY KEY,
+                    suggestion_id INTEGER,
+                    added_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS order_dynamic_green (
+                    word TEXT PRIMARY KEY,
+                    weight INTEGER NOT NULL CHECK(weight BETWEEN 1 AND 3),
+                    suggestion_id INTEGER,
+                    added_at TEXT NOT NULL
+                );
                 """
             )
             run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(order_runs)").fetchall()}
@@ -183,6 +260,31 @@ class SeenStorage:
                     """
                 )
                 conn.execute("DROP TABLE order_runs_old")
+            run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(order_runs)").fetchall()}
+            if "status" not in run_columns:
+                conn.execute("ALTER TABLE order_runs ADD COLUMN status TEXT NOT NULL DEFAULT ''")
+            rejected_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(rejected_orders)").fetchall()
+            }
+            if "matched_red" not in rejected_columns:
+                conn.execute("ALTER TABLE rejected_orders ADD COLUMN matched_red TEXT NOT NULL DEFAULT ''")
+            if "red_kind" not in rejected_columns:
+                conn.execute("ALTER TABLE rejected_orders ADD COLUMN red_kind TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS order_outbox (
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    done_chats TEXT NOT NULL DEFAULT '[]',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (source, external_id)
+                )
+                """
+            )
             conn.commit()
 
     def is_seen(self, source: str, external_id: str) -> bool:
@@ -343,15 +445,18 @@ class SeenStorage:
         parked: int,
         auth_error: str,
         reasons: dict[str, int],
+        status: str = "",
     ) -> None:
         payload = json.dumps(reasons, ensure_ascii=False, sort_keys=True)
+        if not status:
+            status = run_status(auth_error=auth_error, found=found, new_sent=new_sent)
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO order_runs (
-                    source, started_at, found, passed, new_sent, parked, auth_error, reasons_json
+                    source, started_at, found, passed, new_sent, parked, auth_error, reasons_json, status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source) DO UPDATE SET
                     started_at = excluded.started_at,
                     found = excluded.found,
@@ -359,44 +464,190 @@ class SeenStorage:
                     new_sent = excluded.new_sent,
                     parked = excluded.parked,
                     auth_error = excluded.auth_error,
-                    reasons_json = excluded.reasons_json
+                    reasons_json = excluded.reasons_json,
+                    status = excluded.status
                 """,
-                (source, started_at, found, passed, new_sent, parked, auth_error, payload),
+                (source, started_at, found, passed, new_sent, parked, auth_error, payload, status),
+            )
+            now = datetime.now(tz=UTC)
+            failed = 1 if status in {"source_failed", "auth_failed"} else 0
+            conn.execute(
+                """
+                INSERT INTO order_run_hours (hour, source, polls, failed) VALUES (?, ?, 1, ?)
+                ON CONFLICT(hour, source) DO UPDATE SET polls = polls + 1, failed = failed + excluded.failed
+                """,
+                (now.strftime("%Y-%m-%dT%H"), source, failed),
+            )
+            conn.execute(
+                "DELETE FROM order_run_hours WHERE hour < ?",
+                ((now - timedelta(days=8)).strftime("%Y-%m-%dT%H"),),
             )
             conn.commit()
+
+    def run_counts(self, now: datetime | None = None, hours: int = 24) -> dict[str, tuple[int, int]]:
+        """Passes and failed passes per source over the last `hours` hours."""
+        since = ((now or datetime.now(tz=UTC)).astimezone(UTC) - timedelta(hours=hours - 1)).strftime("%Y-%m-%dT%H")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT source, SUM(polls), SUM(failed) FROM order_run_hours WHERE hour >= ? GROUP BY source",
+                (since,),
+            ).fetchall()
+        return {str(row[0]): (int(row[1] or 0), int(row[2] or 0)) for row in rows}
 
     def runs(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM order_runs ORDER BY source").fetchall()
+        counts = self.run_counts()
         result = []
         for row in rows:
             item = dict(row)
             item["reasons"] = json.loads(item.pop("reasons_json"))
+            item["polls_24h"], item["failed_24h"] = counts.get(item["source"], (0, 0))
             result.append(item)
         return result
 
-    def remember_rejection(self, *, order_id: str, title: str, reason: str, now: datetime) -> None:
+    @staticmethod
+    def _prune_rejections(conn: sqlite3.Connection, current: datetime) -> None:
+        cutoff = (current - timedelta(days=30)).isoformat(timespec="seconds")
+        red_cutoff = (current - timedelta(days=RED_REJECTION_DAYS)).isoformat(timespec="seconds")
+        conn.execute(
+            "DELETE FROM rejected_orders WHERE created_at < ? AND (matched_red = '' OR created_at < ?)",
+            (cutoff, red_cutoff),
+        )
+
+    def remember_rejection(
+        self,
+        *,
+        order_id: str,
+        title: str,
+        reason: str,
+        now: datetime,
+        matched_red: str = "",
+        red_kind: str = "",
+    ) -> None:
         current = now.astimezone(UTC)
         stamp = current.isoformat(timespec="seconds")
-        cutoff = (current - timedelta(days=30)).isoformat(timespec="seconds")
         with self._connect() as conn:
-            conn.execute("DELETE FROM rejected_orders WHERE created_at < ?", (cutoff,))
+            self._prune_rejections(conn, current)
             conn.execute(
                 """
-                INSERT INTO rejected_orders (order_id, reason, title, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO rejected_orders (order_id, reason, title, created_at, matched_red, red_kind)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(order_id, reason) DO UPDATE SET
-                    title = excluded.title
+                    title = excluded.title,
+                    matched_red = excluded.matched_red,
+                    red_kind = excluded.red_kind
                 """,
-                (order_id, reason, title, stamp),
+                (order_id, reason, title, stamp, matched_red, red_kind),
             )
             conn.commit()
+
+    def red_rejections(self, since_iso: str = "") -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT matched_red AS word, red_kind AS kind, title, order_id, created_at AS rejected_at
+                FROM rejected_orders
+                WHERE matched_red != '' AND created_at >= ?
+                ORDER BY created_at DESC
+                """,
+                (since_iso,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def outbox_has(self, source: str, external_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM order_outbox WHERE source = ? AND external_id = ?",
+                (source, external_id),
+            ).fetchone()
+        return row is not None
+
+    def outbox_add(self, *, source: str, external_id: str, payload: dict, now: datetime) -> bool:
+        stamp = now.astimezone(UTC).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO order_outbox (source, external_id, payload, next_attempt_at, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (source, external_id, json.dumps(payload, ensure_ascii=False), stamp, stamp),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def outbox_due(self, now: datetime) -> list[dict]:
+        stamp = now.astimezone(UTC).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM order_outbox WHERE next_attempt_at <= ?
+                ORDER BY created_at, external_id
+                """,
+                (stamp,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"])
+            item["done_chats"] = [int(chat) for chat in json.loads(item["done_chats"])]
+            result.append(item)
+        return result
+
+    def outbox_size(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM order_outbox").fetchone()
+        return int(row[0])
+
+    def outbox_chat_done(self, source: str, external_id: str, done_chats: list[int]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE order_outbox SET done_chats = ? WHERE source = ? AND external_id = ?",
+                (json.dumps(sorted(set(done_chats))), source, external_id),
+            )
+            conn.commit()
+
+    def outbox_failed(
+        self, source: str, external_id: str, *, error: str, next_attempt_at: datetime
+    ) -> int:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE order_outbox
+                SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?
+                WHERE source = ? AND external_id = ?
+                """,
+                (error[:200], next_attempt_at.astimezone(UTC).isoformat(timespec="seconds"), source, external_id),
+            )
+            row = conn.execute(
+                "SELECT attempts FROM order_outbox WHERE source = ? AND external_id = ?",
+                (source, external_id),
+            ).fetchone()
+            conn.commit()
+        return 0 if row is None else int(row[0])
+
+    def outbox_complete(self, *, source: str, external_id: str, title: str, link: str, price: str) -> bool:
+        """Marks the order seen and drops it from the queue in one transaction."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO seen_orders (source, external_id, title, link, price, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (source, external_id, title, link, price, datetime.now(tz=UTC).isoformat()),
+            )
+            conn.execute(
+                "DELETE FROM order_outbox WHERE source = ? AND external_id = ?",
+                (source, external_id),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
 
     def rejection_report(self, now: datetime) -> dict:
         current = now.astimezone(UTC)
         cutoff = (current - timedelta(days=30)).isoformat(timespec="seconds")
         with self._connect() as conn:
-            conn.execute("DELETE FROM rejected_orders WHERE created_at < ?", (cutoff,))
+            self._prune_rejections(conn, current)
             conn.commit()
             counts = conn.execute(
                 """
@@ -653,14 +904,27 @@ class SeenStorage:
 
     def dynamic_red_words(self) -> tuple[str, ...]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT word FROM order_dynamic_red ORDER BY word").fetchall()
+            rows = conn.execute(
+                "SELECT word FROM order_title_red UNION SELECT word FROM order_dynamic_red ORDER BY word"
+            ).fetchall()
         return tuple(str(row["word"]) for row in rows)
+
+    def dynamic_green_words(self) -> dict[str, int]:
+        with self._connect() as conn:
+            return dict(conn.execute("SELECT word, weight FROM order_dynamic_green ORDER BY word"))
+
+    def add_dynamic_green(self, word: str, weight: int, *, suggestion_id: int, added_at: str) -> None:
+        with self._connect() as conn, conn:
+            conn.execute(
+                "INSERT INTO order_dynamic_green (word, weight, suggestion_id, added_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(word) DO NOTHING", (word, weight, suggestion_id, added_at),
+            )
 
     def add_dynamic_red(self, word: str, *, suggestion_id: int, added_at: str) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO order_dynamic_red (word, suggestion_id, added_at)
+                INSERT INTO order_title_red (word, suggestion_id, added_at)
                 VALUES (?, ?, ?)
                 ON CONFLICT(word) DO UPDATE SET
                     suggestion_id = excluded.suggestion_id,

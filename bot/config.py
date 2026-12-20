@@ -106,13 +106,15 @@ GREEN_WEIGHTS: dict[str, int] = {
     "apscheduler": 1,
     "логирование": 1,
     "мониторинг": 1,
+    "mini app": 1,
+    "mini apps": 1,
+    "miniapp": 1,
 }
 
 GREEN_SCORE_THRESHOLD = 3
 
 RED_KEYWORDS: tuple[str, ...] = (
     "salebot",
-    "n8n",
     "make",
     "zapier",
     "airtable",
@@ -123,9 +125,6 @@ RED_KEYWORDS: tuple[str, ...] = (
     "angular",
     "frontend",
     "фронтенд",
-    "mini app",
-    "tma",
-    "telegram mini app",
     "wordpress",
     "joomla",
     "bitrix",
@@ -180,7 +179,6 @@ RED_KEYWORDS: tuple[str, ...] = (
     "3д",
     "моделирование",
     "мини-приложение",
-    "mini apps",
     "мобильное приложение",
     "смм",
     "раскрутка",
@@ -210,6 +208,10 @@ GRAY_KEYWORDS: tuple[str, ...] = (
     "gpt",
     "docker-compose",
     "kubernetes",
+    "mini app",
+    "mini apps",
+    "telegram mini app",
+    "tma",
     "срочно",
     "завтра",
     "вчера",
@@ -231,7 +233,8 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str = Field(default="PLACEHOLDER_TOKEN")
     NOTIFY_CHAT_IDS: str = Field(default="")
 
-    ENABLE_KWORK_IMAP: bool = Field(default=True)
+    ENABLE_KWORK_IMAP: bool = Field(default=False)
+    IMAP_TIMEOUT_SECONDS: int = Field(default=30)
     IMAP_HOST: str = Field(default="")
     IMAP_PORT: int = Field(default=993)
     IMAP_USERNAME: str = Field(default="")
@@ -245,6 +248,7 @@ class Settings(BaseSettings):
     KWORK_TOKEN: str = Field(default="")
     KWORK_TOKEN_UPDATED_AT: str = Field(default="")
     KWORK_TOKEN_WARN_DAYS: int = Field(default=7)
+    KWORK_MAX_CATCHUP_PAGES: int = Field(default=5)
 
     CORE_KEYWORDS: str = Field(default=DEFAULT_CORE_KEYWORDS)
     SECONDARY_KEYWORDS: str = Field(default=DEFAULT_SECONDARY_KEYWORDS)
