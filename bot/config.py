@@ -109,6 +109,7 @@ GREEN_WEIGHTS: dict[str, int] = {
     "mini app": 1,
     "mini apps": 1,
     "miniapp": 1,
+    "мини-приложение": 1,
 }
 
 GREEN_SCORE_THRESHOLD = 3
@@ -178,7 +179,6 @@ RED_KEYWORDS: tuple[str, ...] = (
     "3d",
     "3д",
     "моделирование",
-    "мини-приложение",
     "мобильное приложение",
     "смм",
     "раскрутка",
@@ -217,6 +217,9 @@ GRAY_KEYWORDS: tuple[str, ...] = (
     "вчера",
     "за 2 дня",
 )
+
+# Серые слова, которые ищутся во всех падежных формах («мини-приложения», «мини приложение»).
+GRAY_STEM_KEYWORDS: tuple[str, ...] = ("мини-приложение",)
 
 BUDGET_DROP_RUB = 5000
 GRAY_BUDGET_RUB = 3000

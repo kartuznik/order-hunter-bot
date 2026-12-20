@@ -155,6 +155,14 @@ def test_mini_app_is_gray_not_red() -> None:
     expect(card("Доработка Mini Apps"), REASON_LOW)
 
 
+def test_russian_mini_app_is_gray_not_red() -> None:
+    assert _matched_red("разработка мини-приложения для телеграм") is None
+    expect(card("Мини-приложение для Telegram бота на Python"), REASON_GRAY, gray=True)
+    expect(card("Доработка мини-приложения ВК", "бэкенд на python, бот"), REASON_GRAY, gray=True)
+    expect(card("Создать мини приложение"), REASON_LOW)
+    expect(card("Разработка мобильного приложения"), REASON_RED)
+
+
 def test_video_and_mobile_are_red() -> None:
     mobile = card("Разработка мобильного приложения")
     montage = card("Монтаж YouTube роликов + AI сцены")

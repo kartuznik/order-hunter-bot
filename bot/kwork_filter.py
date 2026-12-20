@@ -9,6 +9,7 @@ from bot.config import (
     GRAY_BUDGET_RUB,
     GRAY_KEYWORDS,
     GRAY_MODULE_COUNT,
+    GRAY_STEM_KEYWORDS,
     GREEN_SCORE_THRESHOLD,
     GREEN_WEIGHTS,
     RED_KEYWORDS,
@@ -244,6 +245,9 @@ def _has_green_core(text: str) -> bool:
 
 def _is_gray(text: str, *, budget: int | None, modules: int | None) -> bool:
     if _has_any(text, GRAY_KEYWORDS):
+        return True
+    stems = [_stem_token(token) for token in _TOKEN_RE.findall(text)]
+    if any(_weight_term_matches(text, stems, term) for term in GRAY_STEM_KEYWORDS):
         return True
     if _has(text, "claude") and _has(text, "python"):
         return True
