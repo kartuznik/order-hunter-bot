@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, time, timedelta, timezone, tzinfo
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -11,6 +12,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from bot.database import SeenStorage
 from bot.kwork_filter import parse_budget_rub
 from bot.models import OrderCard
+from bot.restart_requests import BUTTONS as RESTART_BUTTONS
+from bot.restart_requests import RESTART_PREFIX, request_restart
 from bot.run_control import RunControl
 from bot.suggestions import apply_suggestion, decline_suggestion, refresh_suggestions, suggestion_lines
 
@@ -48,6 +51,7 @@ COMMANDS = {
     "/parked_clear",
     "/suggestions",
     "/rejected_stats",
+    "/restart",
 }
 
 
@@ -122,6 +126,14 @@ def _card_from_snapshot(snapshot: dict) -> OrderCard:
         price=str(snapshot["price"]),
         user_id=snapshot["user_id"],
         username=str(snapshot["username"] or ""),
+    )
+
+
+def restart_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=f"{RESTART_PREFIX}{code}")] for code, text in RESTART_BUTTONS
+        ]
     )
 
 
@@ -272,10 +284,11 @@ def format_suggestions(storage: SeenStorage) -> str:
 
 
 class OwnerCommands:
-    def __init__(self, storage: SeenStorage, run_control: RunControl, run_kwork) -> None:
+    def __init__(self, storage: SeenStorage, run_control: RunControl, run_kwork, data_dir: Path | None = None) -> None:
         self.storage = storage
         self.run_control = run_control
         self._run_kwork = run_kwork
+        self.data_dir = data_dir
 
     async def run_now(self, *, now: datetime | None = None) -> str:
         moment = now or datetime.now(tz=UTC)
@@ -387,6 +400,10 @@ class OwnerCommands:
 
     def handle_callback(self, data: str, *, now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
         moment = now or datetime.now(tz=UTC)
+        if data.startswith(RESTART_PREFIX):
+            if self.data_dir is None:
+                return "Перезапуск недоступен: не задана папка данных.", None
+            return request_restart(self.data_dir, data[len(RESTART_PREFIX) :], via="order", now=moment), None
         if data.startswith("sg:"):
             return self._suggestion_callback(data, moment), None
         if not data.startswith("fb:"):

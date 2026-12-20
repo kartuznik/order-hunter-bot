@@ -44,20 +44,20 @@ class Notifier:
         if self._bot is not None:
             await self._bot.session.close()
 
-    async def send_startup_test(self) -> None:
-        text = "🧪 Order Hunter стартовал. Тестовое уведомление."
+    async def send_startup_test(self, text: str | None = None) -> None:
+        text = text or "🧪 Order Hunter стартовал. Тестовое уведомление."
         if self._settings.dry_run or not self._settings.notify_chat_ids:
             logger.info("[DRY-RUN] %s", text)
             return
         for chat_id in self._settings.notify_chat_ids:
             await self._bot.send_message(chat_id=chat_id, text=text)
 
-    async def announce_startup(self, stop_event: asyncio.Event) -> bool:
+    async def announce_startup(self, stop_event: asyncio.Event, text: str | None = None) -> bool:
         """Retries the start message with a growing pause; the bot keeps working meanwhile."""
         delay = STARTUP_BACKOFF_FIRST
         while not stop_event.is_set():
             try:
-                await self.send_startup_test()
+                await self.send_startup_test(text)
                 self.telegram_ok = True
                 return True
             except Exception as error:

@@ -29,6 +29,7 @@ from bot.kwork_imap import fetch_kwork_mail
 from bot.models import OrderCard
 from bot.notifier import Delivery, Notifier
 from bot.owner_commands import OwnerCommands, callback_key
+from bot.restart_requests import clear_notice, notice_text, read_notice
 from bot.run_control import RunControl
 from bot.single_instance import acquire
 from bot.stats_listener import run_stats_listener
@@ -318,6 +319,18 @@ async def run_token_expiry_loop(
             continue
 
 
+async def announce_start(notifier: Notifier, data_dir: Path, stop_event: asyncio.Event) -> bool:
+    """Start message; after a watchdog restart it says the bot is running again and why."""
+    notice = read_notice(data_dir)
+    text = notice_text("order", notice) if notice is not None else None
+    if notice is not None:
+        logger.info("Started after a watchdog restart: %s", notice.get("reason"))
+    sent = await notifier.announce_startup(stop_event, text=text)
+    if sent and notice is not None:
+        clear_notice(data_dir)
+    return sent
+
+
 async def main(stop_event: asyncio.Event | None = None) -> None:
     settings = get_settings()
     storage = SeenStorage(settings.db_file)
@@ -348,8 +361,9 @@ async def main(stop_event: asyncio.Event | None = None) -> None:
     async def _run_kwork():
         return await _kwork_tick(storage=storage, notifier=notifier, accept_cards=_accept_kwork)
 
-    commands = OwnerCommands(storage, run_control, _run_kwork)
-    startup_task = asyncio.create_task(notifier.announce_startup(stop_event))
+    data_dir = settings.db_file.parent
+    commands = OwnerCommands(storage, run_control, _run_kwork, data_dir=data_dir)
+    startup_task = asyncio.create_task(announce_start(notifier, data_dir, stop_event))
     stats_task = asyncio.create_task(
         run_stats_listener(
             settings=settings,

@@ -13,7 +13,8 @@ from bot.database import SeenStorage
 from bot.filter_audit import filter_audit
 from bot.kwork_api import NOTICE_AUTH
 from bot.kwork_token import render_token_status
-from bot.owner_commands import OwnerCommands, command_name
+from bot.owner_commands import OwnerCommands, command_name, restart_keyboard
+from bot.restart_requests import MENU_TEXT as RESTART_MENU_TEXT
 from bot.selection_marks import handle_mark
 
 logger = logging.getLogger("order_hunter.stats_listener")
@@ -98,6 +99,9 @@ async def _handle_update(bot: Bot, settings: Settings, storage: SeenStorage, com
     if chat_id not in settings.notify_chat_ids:
         with contextlib.suppress(Exception):
             await bot.send_message(chat_id=chat_id, text="Недостаточно прав.")
+        return
+    if name == "/restart":
+        await bot.send_message(chat_id=chat_id, text=RESTART_MENU_TEXT, reply_markup=restart_keyboard())
         return
     if name == "/suggestions":
         markups = commands.suggestion_markups()

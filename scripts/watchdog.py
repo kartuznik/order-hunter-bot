@@ -13,6 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,18 @@ PENDING_LIMIT = 50
 HISTORY_KEEP = timedelta(days=3)
 EXIT_BROKEN_DB = 4
 COMMAND_TIMEOUT = 45
+# Code restart: files must be quiet this long, so a bot is not restarted in the middle of an edit.
+CODE_QUIET = timedelta(minutes=2)
+CODE_SKIP_DIRS = {"data", "logs", "digests", "tests", "scripts", "docs", "deploy", "__pycache__", "venv", "env"}
+STOP_WAIT_SECONDS = 20
+START_WAIT_SECONDS = 45
+WAIT_STEP_SECONDS = 2
+# Shared with the bots (bot/restart_requests.py, vacancy_hunter/restart_requests.py).
+REQUESTS_DIR = "restart_requests"
+NOTICE_FILE = "restart_notice.json"
+REQUEST_TARGETS = {"vacancy": ("vacancy",), "order": ("order",), "both": ("order", "vacancy")}
+REASON_CODE = "код обновлён"
+REASON_TELEGRAM = "запрос из Telegram"
 
 
 @dataclass(frozen=True)
@@ -45,6 +58,7 @@ class BotSpec:
     task_name: str
     pattern: str
     exclude: str = ""
+    extra_code: tuple[Path, ...] = ()
 
     @property
     def data(self) -> Path:
@@ -142,7 +156,8 @@ class System:
     def python_processes(self) -> list[dict]:
         command = (
             "Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" | "
-            "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+            "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,"
+            "@{n='Created';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"
         )
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
@@ -165,6 +180,22 @@ class System:
             timeout=COMMAND_TIMEOUT,
         )
         return result.returncode == 0
+
+    def kill_tree(self, pid: int) -> bool:
+        result = subprocess.run(
+            ["taskkill.exe", "/T", "/F", "/PID", str(int(pid))],
+            capture_output=True,
+            timeout=COMMAND_TIMEOUT,
+        )
+        return result.returncode == 0
+
+    def stop_task(self, spec: BotSpec) -> None:
+        """Ends the scheduler task so its wrapper does not start the bot again on its own."""
+        if spec.task_name:
+            subprocess.run(["schtasks.exe", "/End", "/TN", spec.task_name], capture_output=True, timeout=COMMAND_TIMEOUT)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
 
     def launch(self, spec: BotSpec) -> str:
         if spec.task_name:
@@ -271,6 +302,41 @@ def _mentions_root(proc: dict, root: str) -> bool:
     return exe.startswith(root) or root in command
 
 
+def code_files(spec: BotSpec) -> list[Path]:
+    """.py files the bot runs plus its start scripts; logs, databases, heartbeat, caches and tests are skipped."""
+    found: list[Path] = []
+    if spec.root.is_dir():
+        for folder, dirs, files in os.walk(spec.root):
+            dirs[:] = [name for name in dirs if not name.startswith(".") and name.lower() not in CODE_SKIP_DIRS]
+            found.extend(Path(folder) / name for name in files if name.endswith(".py"))
+    found.extend(path for path in spec.extra_code if path.is_file())
+    return found
+
+
+def newest_code(spec: BotSpec) -> tuple[datetime, Path] | None:
+    newest: tuple[datetime, Path] | None = None
+    for path in code_files(spec):
+        try:
+            changed = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        except OSError:
+            continue
+        if newest is None or changed > newest[0]:
+            newest = (changed, path)
+    return newest
+
+
+def bot_started(spec: BotSpec, processes: list[dict]) -> datetime | None:
+    """Start of the bot: the earliest of its python.exe processes (launcher parent and child are one bot)."""
+    pids = set(find_bot_pids(spec, processes))
+    times = [parse_ts(proc.get("Created")) for proc in processes if int(proc.get("ProcessId") or 0) in pids]
+    known = [moment for moment in times if moment is not None]
+    return min(known) if known else None
+
+
+def clock(moment: datetime) -> str:
+    return moment.astimezone(MSK).strftime("%d.%m %H:%M:%S")
+
+
 class Watchdog:
     def __init__(
         self,
@@ -307,6 +373,7 @@ class Watchdog:
         state.setdefault("checks", [])
         state.setdefault("orphan_since", {})
         state.setdefault("poll_null_since", {})
+        state.setdefault("code_restarts", {})
         return state
 
     def processes(self) -> list[dict]:
@@ -331,11 +398,19 @@ class Watchdog:
         telegram_ok = self.telegram.check()
         self._track_telegram(telegram_ok)
         report: dict[str, Any] = {"telegram_ok": telegram_ok, "after_pause": after_pause, "bots": {}}
+        requests = self.take_requests()
         for spec in self.bots:
             observation = self.inspect(spec)
             action = self.act(spec, observation, after_pause)
             report["bots"][spec.key] = {"status": observation.status, "detail": observation.detail, "action": action}
             self.out(f"{spec.key}: {observation.status} {observation.detail} -> {action}".rstrip())
+            asked = [item for item in requests if spec.key in item["keys"]]
+            restart = self.restart_if_needed(spec, observation, action, bool(asked))
+            if restart:
+                report["bots"][spec.key]["restart"] = restart
+                for item in asked:
+                    item["results"][spec.key] = restart
+        self.finish_requests(requests)
         self._maybe_summary(report)
         report["delivered"] = self._deliver(telegram_ok)
         self.state["last_check_at"] = self.now.isoformat()
@@ -449,6 +524,172 @@ class Watchdog:
         if fresh:
             incidents[spec.key] = {"kind": status, "since": self.now.isoformat(), "alerted": True}
         return action
+
+    # --- restarts: changed code and Telegram requests ----------------------
+
+    def take_requests(self) -> list[dict]:
+        """Claims every waiting request file by renaming it, so one request is executed only once."""
+        claimed: list[dict] = []
+        for spec in self.bots:
+            folder = spec.data / REQUESTS_DIR
+            if not folder.is_dir():
+                continue
+            self._prune_requests(folder)
+            for path in sorted(folder.glob("*.json")):
+                if self.dry_run:
+                    self.out(f"[dry-run] запрос перезапуска {path.name} не забран")
+                    continue
+                taken = path.with_suffix(".taken")
+                try:
+                    os.replace(path, taken)
+                except OSError:
+                    continue
+                data = read_json(taken) or {}
+                keys = REQUEST_TARGETS.get(str(data.get("target")), ())
+                self.out(f"запрос перезапуска {data.get('id', path.stem)}: {data.get('target')} (из бота {data.get('via')})")
+                claimed.append({"path": taken, "data": data, "keys": keys, "results": {}})
+        return claimed
+
+    def finish_requests(self, claimed: list[dict]) -> None:
+        for item in claimed:
+            data = dict(item["data"])
+            data["done_at"] = self.now.isoformat()
+            data["results"] = item["results"] or {"error": "неизвестная цель запроса"}
+            done = item["path"].with_suffix(".done")
+            try:
+                item["path"].write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(item["path"], done)
+            except OSError as exc:
+                self.out(f"запрос {item['path'].name}: не удалось отметить выполненным ({type(exc).__name__})")
+
+    def _prune_requests(self, folder: Path) -> None:
+        border = (self.now - HISTORY_KEEP).timestamp()
+        for path in folder.glob("*.done"):
+            try:
+                if path.stat().st_mtime < border:
+                    path.unlink()
+            except OSError:
+                continue
+
+    def restart_if_needed(self, spec: BotSpec, observation: Observation, action: str, asked: bool) -> str:
+        reasons = [REASON_TELEGRAM] if asked else []
+        code = self._code_change(spec, observation)
+        if code is not None:
+            reasons.append(f"{REASON_CODE} ({code['detail']})")
+        if not reasons:
+            return ""
+        reason = "; ".join(reasons)
+        if "launched" in action:
+            self.out(f"{spec.key}: перезапуск не нужен ({reason}): бот уже запущен заново этой проверкой")
+            if code is not None:
+                self.state["code_restarts"][spec.key] = {"version": code["version"], "at": self.now.isoformat(), "result": "started by check"}
+            return "уже запущен заново этой проверкой"
+        if self.dry_run:
+            self.out(f"{spec.key}: [dry-run] перезапуск, причина: {reason}")
+            return "dry-run"
+        if code is not None:
+            # Recorded before the attempt: the same code version never triggers a second restart.
+            self.state["code_restarts"][spec.key] = {"version": code["version"], "at": self.now.isoformat(), "result": "in progress"}
+        short = ", ".join(name for name, on in ((REASON_TELEGRAM, asked), (REASON_CODE, code is not None)) if on)
+        result = self._restart(spec, reason, short=short)
+        if code is not None:
+            self.state["code_restarts"][spec.key]["result"] = result
+        return result
+
+    def _code_change(self, spec: BotSpec, observation: Observation) -> dict | None:
+        if observation.status != "ok":
+            return None
+        newest = newest_code(spec)
+        if newest is None:
+            return None
+        changed, path = newest
+        started = bot_started(spec, self.processes())
+        if started is None or changed <= started:
+            return None
+        version = changed.isoformat()
+        try:
+            name = str(path.relative_to(spec.root))
+        except ValueError:
+            name = path.name
+        detail = f"{name} изменён {clock(changed)}, процесс запущен {clock(started)}"
+        record = self.state["code_restarts"].get(spec.key) or {}
+        if record.get("version") == version:
+            if not record.get("reported"):
+                record["reported"] = True
+                self.out(
+                    f"{spec.key}: ОШИБКА: после перезапуска из-за обновления кода ({detail}) процесс всё ещё старше кода "
+                    f"(итог: {record.get('result')}). Повторно из-за этого изменения не перезапускаю."
+                )
+                self.queue(
+                    f"❌ {spec.label}: перезапуск на новом коде не удался ({record.get('result')}). "
+                    "Сторож не повторяет его на каждой проверке; можно запросить вручную: /restart."
+                )
+            return None
+        quiet = self.now - changed
+        if quiet < CODE_QUIET:
+            self.out(f"{spec.key}: {REASON_CODE} ({detail}), жду {int(CODE_QUIET.total_seconds() // 60)} мин без изменений файлов")
+            return None
+        return {"version": version, "detail": detail}
+
+    def _running(self, spec: BotSpec) -> bool:
+        self._processes = None
+        return self.system.lock_state(spec.lock_file) is True or bool(find_bot_pids(spec, self.processes()))
+
+    def _wait(self, condition: Callable[[], bool], seconds: int) -> bool:
+        for _ in range(max(1, seconds // WAIT_STEP_SECONDS)):
+            if condition():
+                return True
+            self.system.sleep(WAIT_STEP_SECONDS)
+        return condition()
+
+    def _restart(self, spec: BotSpec, reason: str, *, short: str) -> str:
+        old = find_bot_pids(spec, self.processes())
+        self.out(f"{spec.key}: перезапуск, причина: {reason}; останавливаю pid {','.join(map(str, old)) or 'нет'}")
+        try:
+            self.system.stop_task(spec)
+        except Exception as exc:
+            self.out(f"{spec.key}: задача планировщика не остановлена: {type(exc).__name__}")
+        for pid in old:
+            try:
+                self.system.kill_tree(pid)
+            except Exception as exc:
+                self.out(f"{spec.key}: pid {pid} не завершён: {type(exc).__name__}")
+        if not self._wait(lambda: not self._running(spec), STOP_WAIT_SECONDS):
+            result = f"ОШИБКА: бот не остановился за {STOP_WAIT_SECONDS} с, новый не запускаю (иначе было бы две копии)"
+            self.out(f"{spec.key}: {result}")
+            self.queue(f"❌ {spec.label}: перезапуск ({short}) не выполнен — старый процесс не остановился.")
+            return result
+        try:
+            write_json_atomic(spec.data / NOTICE_FILE, {"reason": short, "at": self.now.isoformat()})
+        except OSError:
+            pass
+        try:
+            how = self.system.launch(spec)
+        except Exception as exc:
+            result = f"ОШИБКА: запуск не удался ({type(exc).__name__})"
+            self.out(f"{spec.key}: {result}")
+            self.queue(f"❌ {spec.label}: перезапуск ({short}) не удался — бот не запустился.")
+            return result
+        self.state["restarts"].append({"at": self.now.isoformat(), "bot": spec.key, "reason": short})
+        previous = set(old)
+
+        def started() -> bool:
+            fresh = set(find_bot_pids(spec, self._refreshed())) - previous
+            return bool(fresh) and self.system.lock_state(spec.lock_file) is not False
+
+        if not self._wait(started, START_WAIT_SECONDS):
+            result = f"ОШИБКА: запущен через {how}, но бот не запустился за {START_WAIT_SECONDS} с"
+            self.out(f"{spec.key}: {result}")
+            self.queue(f"❌ {spec.label}: после перезапуска ({short}) бот не запустился. Сторож проверит его снова.")
+            return result
+        fresh = sorted(set(find_bot_pids(spec, self.processes())) - previous)
+        result = f"запущен заново через {how}, pid {','.join(map(str, fresh))}"
+        self.out(f"{spec.key}: перезапуск ({short}) выполнен: {result}")
+        return result
+
+    def _refreshed(self) -> list[dict]:
+        self._processes = None
+        return self.processes()
 
     @staticmethod
     def _human(action: str) -> str:
@@ -664,6 +905,14 @@ def load_order_settings(order_root: Path) -> tuple[str, list[int], Path]:
         os.chdir(previous)
 
 
+def _start_scripts(raw: str) -> tuple[Path, ...]:
+    """The start script and the shared wrapper next to it: a change there also needs a bot restart."""
+    if not raw:
+        return ()
+    script = Path(raw)
+    return (script, script.with_name("hunter-supervisor.ps1"))
+
+
 def build_specs(args: argparse.Namespace) -> list[BotSpec]:
     return [
         BotSpec(
@@ -673,6 +922,7 @@ def build_specs(args: argparse.Namespace) -> list[BotSpec]:
             start_script=Path(args.start_order) if args.start_order else None,
             task_name=args.order_task or "",
             pattern=r"-m\s+bot\.main",
+            extra_code=_start_scripts(args.start_order),
         ),
         BotSpec(
             key="vacancy",
@@ -682,6 +932,7 @@ def build_specs(args: argparse.Namespace) -> list[BotSpec]:
             task_name=args.vacancy_task or "",
             pattern=r"(^|\s|\\|/|\")bot\.py(\s|\"|$)",
             exclude=r"hunter\.py",
+            extra_code=_start_scripts(args.start_vacancy),
         ),
     ]
 
