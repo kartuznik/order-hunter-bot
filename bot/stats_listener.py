@@ -47,6 +47,7 @@ async def run_stats_listener(
     bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
     offset: int | None = None
     delay = POLL_BACKOFF_FIRST
+    connected = False
     try:
         while not stop_event.is_set():
             try:
@@ -57,6 +58,7 @@ async def run_stats_listener(
                 )
             except Exception as error:
                 logger.warning("Stats listener polling error: %s; retry in %ss", type(error).__name__, delay)
+                connected = False
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
@@ -64,6 +66,9 @@ async def run_stats_listener(
                 delay = min(POLL_BACKOFF_MAX, delay * 2)
                 continue
             delay = POLL_BACKOFF_FIRST
+            if not connected:
+                logger.info("Telegram polling connected: owner commands and buttons are accepted")
+                connected = True
 
             for upd in updates:
                 offset = upd.update_id + 1
