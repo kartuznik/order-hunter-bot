@@ -5,6 +5,7 @@ import hashlib
 import imaplib
 import logging
 import re
+import threading
 from collections import OrderedDict
 from email import policy
 from email.parser import BytesParser
@@ -173,7 +174,7 @@ def _fetch_kwork_orders_sync() -> list[OrderCard]:
         logger.info("Kwork IMAP not configured, skipping")
         return []
 
-    mail = imaplib.IMAP4_SSL(settings.IMAP_HOST.strip(), settings.IMAP_PORT)
+    mail = _connect(settings)
     try:
         mail.login(settings.IMAP_USERNAME.strip(), settings.IMAP_APP_PASSWORD.strip())
         mail.select(settings.IMAP_FOLDER.strip() or "INBOX")
@@ -199,12 +200,75 @@ def _fetch_kwork_orders_sync() -> list[OrderCard]:
             pass
 
 
-async def fetch_kwork_orders_from_imap() -> list[OrderCard]:
+def _connect(settings) -> imaplib.IMAP4_SSL:
+    # The timeout covers connect and every later socket read, so a silent server cannot hold the thread forever.
+    return imaplib.IMAP4_SSL(
+        settings.IMAP_HOST.strip(),
+        settings.IMAP_PORT,
+        timeout=max(1, settings.IMAP_TIMEOUT_SECONDS),
+    )
+
+
+_active_threads: set[threading.Thread] = set()
+
+
+async def _run_in_daemon(func, timeout: float):
+    """Runs blocking IMAP work in a daemon thread: a hung read never blocks the event loop or process exit."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def _deliver(result, error) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def _target() -> None:
+        result, error = None, None
+        try:
+            result = func()
+        except BaseException as caught:
+            error = caught
+        finally:
+            _active_threads.discard(threading.current_thread())
+        try:
+            loop.call_soon_threadsafe(_deliver, result, error)
+        except RuntimeError:
+            pass
+
+    thread = threading.Thread(target=_target, name="kwork-imap", daemon=True)
+    _active_threads.add(thread)
+    thread.start()
+    return await asyncio.wait_for(future, timeout=timeout)
+
+
+async def fetch_kwork_mail() -> tuple[list[OrderCard], str]:
+    """Returns cards and an error text; the text is empty when the mailbox answered or mail is off."""
+    settings = get_settings()
+    if not settings.ENABLE_KWORK_IMAP:
+        return [], ""
+    if not settings.imap_ready:
+        logger.info("Kwork IMAP not configured, skipping")
+        return [], ""
+    if any(thread.is_alive() for thread in _active_threads):
+        logger.warning("Kwork IMAP previous read is still hanging; this poll skips mail")
+        return [], "сбой почты: предыдущее чтение ещё висит"
+    budget = max(1, settings.IMAP_TIMEOUT_SECONDS) * 2
     try:
-        return await asyncio.to_thread(_fetch_kwork_orders_sync)
+        return await _run_in_daemon(_fetch_kwork_orders_sync, budget), ""
+    except asyncio.TimeoutError:
+        logger.warning("Kwork IMAP fetch timed out after %ss", budget)
+        return [], f"сбой почты: нет ответа за {budget} с"
     except Exception as error:
-        logger.warning("Kwork IMAP fetch failed, fallback to other sources: %s", error)
-        return []
+        logger.warning("Kwork IMAP fetch failed, fallback to other sources: %s", type(error).__name__)
+        return [], f"сбой почты: {type(error).__name__}"
+
+
+async def fetch_kwork_orders_from_imap() -> list[OrderCard]:
+    cards, _error = await fetch_kwork_mail()
+    return cards
 
 
 async def mark_latest_kwork_mail_unseen() -> bool:
@@ -213,7 +277,7 @@ async def mark_latest_kwork_mail_unseen() -> bool:
         return False
 
     def _mark_unseen() -> bool:
-        mail = imaplib.IMAP4_SSL(settings.IMAP_HOST.strip(), settings.IMAP_PORT)
+        mail = _connect(settings)
         try:
             mail.login(settings.IMAP_USERNAME.strip(), settings.IMAP_APP_PASSWORD.strip())
             mail.select(settings.IMAP_FOLDER.strip() or "INBOX")
@@ -234,6 +298,6 @@ async def mark_latest_kwork_mail_unseen() -> bool:
                 pass
 
     try:
-        return await asyncio.to_thread(_mark_unseen)
+        return await _run_in_daemon(_mark_unseen, max(1, settings.IMAP_TIMEOUT_SECONDS) * 2)
     except Exception:
         return False

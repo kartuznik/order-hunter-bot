@@ -68,6 +68,26 @@ def _commands(storage: SeenStorage, run=None) -> OwnerCommands:
     return OwnerCommands(storage, RunControl(), run or _idle)
 
 
+def test_dynamic_red_matches_title_stem_once():
+    words = ("изображени", "текстов")
+    assert decide_card(_card("Python обработка изображений", description=""), extra_red=("изображен",)).reason == REASON_RED
+    assert decide_card(_card("Python изображение"), extra_red=words).reason == REASON_RED
+    assert decide_card(_card("Python текст", description="изображение"), extra_red=words).accept
+
+
+def test_daily_refresh_survives_restart_and_command_refreshes(tmp_path, monkeypatch):
+    storage = _storage(tmp_path)
+    calls = []
+    monkeypatch.setattr("bot.owner_commands.refresh_suggestions", lambda store, now: calls.append(now))
+    _commands(storage).refresh_daily(NOW)
+    commands = _commands(storage)
+    commands.refresh_daily(NOW + timedelta(hours=1))
+    commands.refresh_daily(NOW + timedelta(days=1))
+    assert calls == [NOW, NOW + timedelta(days=1)]
+    assert commands.suggestion_markups() == []
+    assert len(calls) == 3
+
+
 def test_username_comes_from_project_payload() -> None:
     cards = cards_from_payload(
         {"success": True, "response": [{"id": 15, "title": "Бот", "description": "", "price": 2500, "username": " Buyer "}]}
@@ -236,10 +256,14 @@ def test_budget_suggestion_waits_for_accept(tmp_path: Path) -> None:
 def test_stack_suggestion_ignores_green_words_and_relevant_votes(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     commands = _commands(storage)
+    # Compare against an independent non-stack group.
+    commands.handle_callback(f"fb:r:{_remember(storage, _card('Python бот', external_id='8'))}", now=NOW)
     texts = (
         "Python бот для битрикс",
         "Django сервис битрикс",
         "FastAPI и битрикс",
+        "Битрикс и телеграм",
+        "Битрикс Python",
     )
     for index, title in enumerate(texts, start=1):
         card = _card(title, external_id=str(index), user_id=index)
