@@ -13,7 +13,7 @@ from bot.database import SeenStorage
 from bot.kwork_filter import parse_budget_rub
 from bot.models import OrderCard
 from bot.restart_requests import BUTTONS as RESTART_BUTTONS
-from bot.restart_requests import RESTART_PREFIX, request_restart
+from bot.restart_requests import RESTART_PREFIX, STATUS_CODE, request_restart, status_text
 from bot.run_control import RunControl
 from bot.suggestions import apply_suggestion, decline_suggestion, refresh_suggestions, suggestion_lines
 
@@ -398,8 +398,15 @@ class OwnerCommands:
         refresh_suggestions(self.storage, now=datetime.now(UTC))
         return [(text, suggestion_keyboard(suggestion_id)) for suggestion_id, text in suggestion_lines(self.storage)]
 
+    def status(self, *, now: datetime | None = None) -> str:
+        if self.data_dir is None:
+            return "Статус недоступен: не задана папка данных."
+        return status_text(self.data_dir, "order", now=now)
+
     def handle_callback(self, data: str, *, now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
         moment = now or datetime.now(tz=UTC)
+        if data == f"{RESTART_PREFIX}{STATUS_CODE}":
+            return self.status(now=moment), None
         if data.startswith(RESTART_PREFIX):
             if self.data_dir is None:
                 return "Перезапуск недоступен: не задана папка данных.", None

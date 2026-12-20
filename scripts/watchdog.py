@@ -44,9 +44,14 @@ WAIT_STEP_SECONDS = 2
 # Shared with the bots (bot/restart_requests.py, vacancy_hunter/restart_requests.py).
 REQUESTS_DIR = "restart_requests"
 NOTICE_FILE = "restart_notice.json"
+STATUS_FILE = "hunters_status.json"
 REQUEST_TARGETS = {"vacancy": ("vacancy",), "order": ("order",), "both": ("order", "vacancy")}
 REASON_CODE = "код обновлён"
 REASON_TELEGRAM = "запрос из Telegram"
+REASON_DOWN = "бот не работал"
+REASON_HUNG = "бот завис"
+REASON_UNKNOWN = "бот не работал или завис"
+_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -219,6 +224,23 @@ class System:
             subprocess.Popen(args, creationflags=flags, close_fds=True)
         return "script"
 
+    def git_dirty(self, root: Path) -> bool | None:
+        """True if tracked .py files differ from the commit; None if git could not tell."""
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no", "--", "*.py"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=COMMAND_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        return bool(result.stdout.strip())
+
 
 class Telegram:
     """Owner notifications through aiogram; the token is never printed."""
@@ -337,6 +359,32 @@ def clock(moment: datetime) -> str:
     return moment.astimezone(MSK).strftime("%d.%m %H:%M:%S")
 
 
+def read_commit(root: Path) -> dict | None:
+    """HEAD commit and branch read from .git files, without running git."""
+    git = root / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not head.startswith("ref:"):
+        return {"hash": head, "branch": None} if _SHA.fullmatch(head) else None
+    ref = head[4:].strip()
+    try:
+        value = (git / ref).read_text(encoding="utf-8").strip()
+    except OSError:
+        value = ""
+        try:
+            for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref:
+                    value = parts[0]
+        except OSError:
+            pass
+    if not _SHA.fullmatch(value):
+        return None
+    return {"hash": value, "branch": ref.removeprefix("refs/heads/")}
+
+
 class Watchdog:
     def __init__(
         self,
@@ -374,6 +422,11 @@ class Watchdog:
         state.setdefault("orphan_since", {})
         state.setdefault("poll_null_since", {})
         state.setdefault("code_restarts", {})
+        last = state.setdefault("last_restart", {})
+        for entry in reversed(state["restarts"]):
+            key = entry.get("bot")
+            if key and key not in last:
+                last[key] = {"at": entry.get("at"), "reason": entry.get("reason") or REASON_UNKNOWN}
         return state
 
     def processes(self) -> list[dict]:
@@ -411,6 +464,8 @@ class Watchdog:
                 for item in asked:
                     item["results"][spec.key] = restart
         self.finish_requests(requests)
+        if not self.dry_run:
+            self.write_status(report)
         self._maybe_summary(report)
         report["delivered"] = self._deliver(telegram_ok)
         self.state["last_check_at"] = self.now.isoformat()
@@ -418,6 +473,48 @@ class Watchdog:
         if not self.dry_run:
             write_json_atomic(self.state_path, self.state)
         return report
+
+    def write_status(self, report: dict) -> None:
+        """data/hunters_status.json in both bots: what the «Статус» button shows."""
+        processes = self._refreshed()
+        bots: dict[str, dict] = {}
+        for spec in self.bots:
+            info = report["bots"].get(spec.key, {})
+            started = bot_started(spec, processes)
+            bots[spec.key] = {
+                "label": spec.label,
+                "data_dir": str(spec.data),
+                "status": info.get("status"),
+                "detail": info.get("detail", ""),
+                "restart": info.get("restart", ""),
+                "running": bool(find_bot_pids(spec, processes)),
+                "started_at": started.isoformat() if started else None,
+                "commit": self._commit(spec, started),
+                "last_restart": self.state["last_restart"].get(spec.key),
+            }
+        payload = {"checked_at": self.now.isoformat(), "bots": bots}
+        for spec in self.bots:
+            try:
+                write_json_atomic(spec.data / STATUS_FILE, payload)
+            except OSError as exc:
+                self.out(f"{spec.key}: статус не записан ({type(exc).__name__})")
+
+    def _commit(self, spec: BotSpec, started: datetime | None) -> dict | None:
+        head = read_commit(spec.root)
+        if head is None:
+            return None
+        note = ""
+        newest = newest_code(spec)
+        if started is not None and newest is not None and newest[0] > started:
+            note = "код изменён после запуска, бот работает на прежней версии"
+        else:
+            checker = getattr(self.system, "git_dirty", None)
+            if checker is not None and checker(spec.root):
+                note = "есть правки кода вне коммита"
+        return {"hash": head["hash"][:7], "branch": head["branch"], "note": note}
+
+    def _remember_restart(self, spec: BotSpec, reason: str) -> None:
+        self.state["last_restart"][spec.key] = {"at": self.now.isoformat(), "reason": reason}
 
     def inspect(self, spec: BotSpec) -> Observation:
         if (spec.data / "watchdog-skip").exists():
@@ -510,12 +607,12 @@ class Watchdog:
             if observation.detail == "обёртка ждёт перед перезапуском":
                 action = "wait for wrapper"
             else:
-                action = self._launch(spec)
+                action = self._launch(spec, REASON_DOWN)
             if fresh:
                 self.queue(f"⚠️ {spec.label} не работал. Сторож: {self._human(action)}.")
         elif status == "hung":
             killed = self._kill(observation.pid)
-            action = f"kill {observation.pid}: {killed}; " + self._launch(spec)
+            action = f"kill {observation.pid}: {killed}; " + self._launch(spec, REASON_HUNG)
             if fresh:
                 self.queue(
                     f"⚠️ {spec.label} завис ({observation.detail}). "
@@ -671,6 +768,7 @@ class Watchdog:
             self.queue(f"❌ {spec.label}: перезапуск ({short}) не удался — бот не запустился.")
             return result
         self.state["restarts"].append({"at": self.now.isoformat(), "bot": spec.key, "reason": short})
+        self._remember_restart(spec, short)
         previous = set(old)
 
         def started() -> bool:
@@ -701,14 +799,15 @@ class Watchdog:
             return "перезапуск пропущен (пробный режим)"
         return "запуск не удался"
 
-    def _launch(self, spec: BotSpec) -> str:
+    def _launch(self, spec: BotSpec, reason: str) -> str:
         if self.dry_run:
             return "dry-run"
         try:
             how = self.system.launch(spec)
         except Exception as exc:
             return f"launch failed: {type(exc).__name__}"
-        self.state["restarts"].append({"at": self.now.isoformat(), "bot": spec.key})
+        self.state["restarts"].append({"at": self.now.isoformat(), "bot": spec.key, "reason": reason})
+        self._remember_restart(spec, reason)
         return f"launched via {how}"
 
     def _kill(self, pid: int | None) -> str:

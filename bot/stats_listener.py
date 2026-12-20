@@ -15,6 +15,9 @@ from bot.kwork_api import NOTICE_AUTH
 from bot.kwork_token import render_token_status
 from bot.owner_commands import OwnerCommands, command_name, restart_keyboard
 from bot.restart_requests import MENU_TEXT as RESTART_MENU_TEXT
+from bot.restart_requests import RESTART_PREFIX, STATUS_CODE
+
+STATUS_CALLBACK = f"{RESTART_PREFIX}{STATUS_CODE}"
 from bot.selection_marks import handle_mark
 
 logger = logging.getLogger("order_hunter.stats_listener")
@@ -162,6 +165,12 @@ async def _handle_callback(bot: Bot, settings: Settings, commands: OwnerCommands
     if chat_id not in settings.notify_chat_ids:
         with contextlib.suppress(Exception):
             await bot.answer_callback_query(query.id, text="Недостаточно прав.")
+        return
+    if (query.data or "") == STATUS_CALLBACK:
+        with contextlib.suppress(Exception):
+            await bot.answer_callback_query(query.id)
+        with contextlib.suppress(Exception):
+            await bot.send_message(chat_id=chat_id, text=commands.status())
         return
     selection = handle_mark(query.data or "")
     answer, markup = selection if selection is not None else commands.handle_callback(query.data or "")

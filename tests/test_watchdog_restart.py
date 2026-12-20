@@ -309,3 +309,100 @@ def test_dry_run_does_not_claim_requests(env):
     path = _request(env, "vacancy", "order")
     env.check(NOON, dry_run=True)
     assert path.exists() and env.system.launched == []
+
+
+# --- status file for the «Статус» button ------------------------------------
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _status(env, bot: str = "order") -> dict:
+    return json.loads((env.roots[bot] / "data" / wd.STATUS_FILE).read_text(encoding="utf-8"))
+
+
+def _git(root: Path, *, packed: bool = False) -> None:
+    git = root / ".git"
+    (git / "refs" / "heads" / "feature").mkdir(parents=True, exist_ok=True)
+    (git / "HEAD").write_text("ref: refs/heads/feature/x\n", encoding="utf-8")
+    if packed:
+        (git / "packed-refs").write_text(f"# pack-refs\n{SHA} refs/heads/feature/x\n", encoding="utf-8")
+    else:
+        (git / "refs" / "heads" / "feature" / "x").write_text(SHA + "\n", encoding="utf-8")
+
+
+def test_status_file_written_to_both_bots(env):
+    env.check(NOON)
+    order, vacancy = _status(env, "order"), _status(env, "vacancy")
+    assert order == vacancy
+    assert order["checked_at"] == NOON.isoformat()
+    for key in ("order", "vacancy"):
+        info = order["bots"][key]
+        assert info["running"] is True and info["status"] == "ok"
+        assert info["started_at"] == STARTED.isoformat()
+        assert info["commit"] is None and info["last_restart"] is None
+        assert info["data_dir"] == str(env.roots[key] / "data")
+
+
+def test_status_records_code_restart_reason_and_new_start(env):
+    _touch(env.roots["vacancy"] / "bot.py", NOON - timedelta(minutes=3))
+    env.check(NOON)
+    info = _status(env)["bots"]["vacancy"]
+    assert info["last_restart"] == {"at": NOON.isoformat(), "reason": "код обновлён"}
+    assert info["started_at"] == (NOON + timedelta(seconds=5)).isoformat()
+    assert _status(env)["bots"]["order"]["last_restart"] is None
+
+
+def test_status_records_launch_of_down_bot(env):
+    for pid in env.system.pids("order"):
+        env.system.kill_tree(pid)
+    env.check(NOON)
+    assert _status(env)["bots"]["order"]["last_restart"] == {"at": NOON.isoformat(), "reason": "бот не работал"}
+
+
+def test_status_commit_from_git_files(env):
+    _git(env.roots["order"])
+    _git(env.roots["vacancy"], packed=True)
+    env.check(NOON)
+    bots = _status(env)["bots"]
+    assert bots["order"]["commit"] == {"hash": SHA[:7], "branch": "feature/x", "note": ""}
+    assert bots["vacancy"]["commit"]["hash"] == SHA[:7]
+
+
+def test_status_commit_flags_code_newer_than_process_and_dirty_tree(env):
+    _git(env.roots["order"])
+    _git(env.roots["vacancy"])
+    _touch(env.roots["order"] / "bot" / "main.py", NOON - timedelta(seconds=30))
+    env.system.git_dirty = lambda root: Path(root) == env.roots["vacancy"]
+    env.check(NOON)
+    bots = _status(env)["bots"]
+    assert bots["order"]["commit"]["note"] == "код изменён после запуска, бот работает на прежней версии"
+    assert bots["vacancy"]["commit"]["note"] == "есть правки кода вне коммита"
+
+
+def test_dry_run_writes_no_status(env):
+    path = env.roots["order"] / "data" / wd.STATUS_FILE
+    path.unlink()
+    env.check(NOON, dry_run=True)
+    assert not path.exists()
+
+
+def test_last_restart_seeded_from_old_history(env):
+    state = json.loads(env.state.read_text(encoding="utf-8"))
+    state.pop("last_restart", None)
+    state["restarts"] = [
+        {"at": (NOON - timedelta(hours=2)).isoformat(), "bot": "order"},
+        {"at": (NOON - timedelta(hours=1)).isoformat(), "bot": "order", "reason": "код обновлён"},
+        {"at": (NOON - timedelta(hours=3)).isoformat(), "bot": "vacancy"},
+    ]
+    env.state.write_text(json.dumps(state), encoding="utf-8")
+    env.check(NOON)
+    bots = _status(env)["bots"]
+    assert bots["order"]["last_restart"]["reason"] == "код обновлён"
+    assert bots["vacancy"]["last_restart"]["reason"] == "бот не работал или завис"
+
+
+def test_read_commit_handles_missing_and_detached(tmp_path):
+    assert wd.read_commit(tmp_path) is None
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text(SHA, encoding="utf-8")
+    assert wd.read_commit(tmp_path) == {"hash": SHA, "branch": None}

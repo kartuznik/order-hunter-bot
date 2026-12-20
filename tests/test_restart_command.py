@@ -70,7 +70,7 @@ def test_restart_menu_for_owner_only(tmp_path):
     chat_id, text, markup = bot.sent[0]
     assert chat_id == 1 and text.startswith("Какого бота перезапустить?")
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
-        ["🔄 Перезапустить бота вакансий"], ["🔄 Перезапустить бота заказов"], ["🔄 Перезапустить оба"],
+        ["🔄 Перезапустить бота вакансий"], ["🔄 Перезапустить бота заказов"], ["🔄 Перезапустить оба"], ["📟 Статус"],
     ]
     stranger = FakeBot()
     asyncio.run(stats_listener._handle_update(stranger, settings, None, commands, _message(99, "/restart")))
@@ -96,7 +96,7 @@ def test_stranger_button_writes_nothing(tmp_path):
 
 
 def test_keyboard_callbacks():
-    assert [row[0].callback_data for row in restart_keyboard().inline_keyboard] == ["rst:v", "rst:o", "rst:b"]
+    assert [row[0].callback_data for row in restart_keyboard().inline_keyboard] == ["rst:v", "rst:o", "rst:b", "rst:s"]
 
 
 def test_start_message_after_watchdog_restart(tmp_path):
