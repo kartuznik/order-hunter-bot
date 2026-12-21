@@ -24,7 +24,7 @@ class WordSuggestions(unittest.TestCase):
         )
 
     def red_votes(self):
-        self.vote("Python", "spam")
+        self.vote("Python", "customer")
         for i in range(5):
             word = "картинки" if i % 2 else "картинок"
             self.vote(f"Собрать {word} Python", description="Керамика")
@@ -58,7 +58,7 @@ class WordSuggestions(unittest.TestCase):
 
     def test_insufficient_lift(self):
         self.red_votes()
-        self.vote("Python картинки", "spam")
+        self.vote("Python картинки", "customer")
         self.assertFalse(refresh_suggestions(self.store, now=self.now))
 
     def test_green_precision_threshold_delta_and_confirmation(self):

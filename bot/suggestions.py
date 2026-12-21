@@ -42,6 +42,16 @@ FAMILIES = (
     ("рисунк", "рисунок"), ("стать", "стат"),
 )
 FAMILY = {stem: forms for forms in FAMILIES for stem in forms}
+STACK_REASONS = {"stack", "profile", "spam"}
+
+
+def _reasons(vote: dict) -> list[str]:
+    return list(vote.get("reasons") or ([vote["reason"]] if vote.get("reason") else []))
+
+
+def _rated(history: list[dict]) -> list[dict]:
+    """«Relevant, but…» is a relevant order with a caveat: it protects words and counts as a positive vote."""
+    return [{**vote, "verdict": "relevant"} if vote["verdict"] == "maybe" else vote for vote in history]
 
 
 def _stamp(now: datetime) -> str:
@@ -54,7 +64,7 @@ def _payload(data: dict) -> str:
 
 
 def _proposals(storage: SeenStorage, now: datetime) -> list[dict]:
-    history = storage.feedback_since("")
+    history = _rated(storage.feedback_since(""))
     since = _stamp(now - WINDOW)
     votes = [v for v in history if v["created_at"] >= since]
     recent = [v for v in history if v["created_at"] >= _stamp(now - POSITIVE_WINDOW)]
@@ -99,7 +109,7 @@ def _budget_proposals(storage: SeenStorage, votes: list[dict]) -> list[dict]:
     lows = [
         vote
         for vote in votes
-        if vote["verdict"] == "junk" and vote["reason"] == "budget" and vote["price_rub"] is not None
+        if vote["verdict"] == "junk" and "budget" in _reasons(vote) and vote["price_rub"] is not None
     ]
     orders = {vote["order_id"] for vote in lows}
     if len(orders) < BUDGET_VOTES:
@@ -119,7 +129,7 @@ def _stack_proposals(votes: list[dict], history=None, excluded=()) -> list[dict]
     stack, other = Counter(), Counter()
     n_stack = 0
     for vote in votes:  # order_feedback has a unique order_id
-        is_stack = vote["verdict"] == "junk" and vote["reason"] == "stack"
+        is_stack = vote["verdict"] == "junk" and not STACK_REASONS.isdisjoint(_reasons(vote))
         n_stack += is_stack
         families = {FAMILY.get(s, (s,)) for s in content_stems(vote["title"])}
         (stack if is_stack else other).update(families)
@@ -241,7 +251,7 @@ def apply_suggestion(storage: SeenStorage, suggestion_id: int, *, now: datetime)
         return f"Применено: порог бюджета {value} ₽."
     if row["kind"] in ("red_word", "green_word"):
         if (row["kind"], row["payload"]) not in {_key(p) for p in _proposals(storage, now)}:
-            return "Предложение устарело или небезопасно. Обновите /suggestions."
+            return "Предложение устарело или небезопасно. Откройте /filters, вкладка «Предложения»."
         word = str(payload["word"])
         if row["kind"] == "green_word":
             storage.add_dynamic_green(word, int(payload["weight"]), suggestion_id=suggestion_id, added_at=stamp)
@@ -270,7 +280,7 @@ def suggestion_lines(storage: SeenStorage) -> list[tuple[int, str]]:
     rows = storage.pending_suggestions()
     words = [{"kind": r["kind"], "payload": json.loads(r["payload"])}
              for r in rows if r["kind"] in ("red_word", "green_word")]
-    forecasts = _forecasts(storage, storage.feedback_since(""), words)
+    forecasts = _forecasts(storage, _rated(storage.feedback_since("")), words)
     for row in rows:
         payload = json.loads(row["payload"])
         if row["kind"] == "budget":

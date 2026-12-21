@@ -401,6 +401,81 @@ def test_last_restart_seeded_from_old_history(env):
     assert bots["vacancy"]["last_restart"]["reason"] == "бот не работал или завис"
 
 
+def _wrapper(env, bot: str, **data) -> None:
+    (env.roots[bot] / "data" / wd.WRAPPER_STATUS).write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_status_shows_whether_supervisor_is_alive(env):
+    alive = env.system.pids("order")[0]
+    _wrapper(env, "order", state="running", wrapper_pid=alive)
+    _wrapper(env, "vacancy", state="running", wrapper_pid=99999)
+    env.check(NOON)
+    bots = _status(env)["bots"]
+    assert bots["order"]["supervised"] is True
+    assert bots["vacancy"]["supervised"] is False
+    _wrapper(env, "order", state="stopped", wrapper_pid=alive)
+    (env.roots["vacancy"] / "data" / wd.WRAPPER_STATUS).unlink()
+    env.check(NOON + timedelta(minutes=5))
+    bots = _status(env)["bots"]
+    assert bots["order"]["supervised"] is False
+    assert bots["vacancy"]["supervised"] is None
+
+
+def test_supervisor_pid_must_be_powershell(env):
+    _wrapper(env, "order", state="running", wrapper_pid=4242)
+    env.system.pid_image = lambda pid: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" if pid == 4242 else ""
+    env.check(NOON)
+    assert _status(env)["bots"]["order"]["supervised"] is True
+    env.system.pid_image = lambda pid: r"C:\Program Files\Some\python.exe"
+    env.check(NOON + timedelta(minutes=5))
+    assert _status(env)["bots"]["order"]["supervised"] is False
+
+
+def test_cyrillic_root_is_matched(tmp_path):
+    root = tmp_path / "Ефим" / "Hunter" / "order-hunter-bot"
+    spec = wd.BotSpec(key="order", label="order-hunter", root=root, start_script=None, task_name="",
+                      pattern=r"-m\s+bot\.main")
+    parent = {"ProcessId": 10, "ParentProcessId": 1, "ExecutablePath": str(root / ".venv" / "Scripts" / "python.exe"),
+              "CommandLine": f"\"{root}\\.venv\\Scripts\\python.exe\" -u -m bot.main", "Created": STARTED.isoformat()}
+    child = {"ProcessId": 11, "ParentProcessId": 10, "ExecutablePath": r"C:\Python312\python.exe",
+             "CommandLine": r'"C:\Python312\python.exe" -u -m bot.main', "Created": STARTED.isoformat()}
+    assert wd.find_bot_pids(spec, [parent, child]) == [10, 11]
+    assert wd.bot_started(spec, [parent, child]) == STARTED
+
+
+def test_every_console_call_is_hidden_and_utf8(monkeypatch):
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return types.SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(wd.subprocess, "run", fake_run)
+    system = wd.System()
+    spec = wd.BotSpec(key="order", label="o", root=Path("x"), start_script=None, task_name="T", pattern="p")
+    system.python_processes()
+    system.kill(1)
+    system.kill_tree(1)
+    system.stop_task(spec)
+    system.launch(spec)
+    system.git_dirty(Path("x"))
+    assert [args[0] for args, _ in calls] == ["powershell.exe", "taskkill.exe", "taskkill.exe", "schtasks.exe",
+                                             "schtasks.exe", "git"]
+    for _, kwargs in calls:
+        assert kwargs["creationflags"] & wd.CREATE_NO_WINDOW
+    assert calls[0][0][-1].startswith("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding")
+
+
+def test_second_check_is_skipped_while_first_holds_lock(tmp_path):
+    first = wd.acquire_run_lock(tmp_path / "watchdog.lock")
+    assert first is not None
+    assert wd.acquire_run_lock(tmp_path / "watchdog.lock") is None
+    first.close()
+    again = wd.acquire_run_lock(tmp_path / "watchdog.lock")
+    assert again is not None
+    again.close()
+
+
 def test_read_commit_handles_missing_and_detached(tmp_path):
     assert wd.read_commit(tmp_path) is None
     (tmp_path / ".git").mkdir()

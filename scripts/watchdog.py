@@ -52,6 +52,11 @@ REASON_DOWN = "бот не работал"
 REASON_HUNG = "бот завис"
 REASON_UNKNOWN = "бот не работал или завис"
 _SHA = re.compile(r"[0-9a-f]{40}")
+WRAPPER_STATUS = "wrapper_status.json"
+# Console tools get no window even when the watchdog itself runs without a console.
+CREATE_NO_WINDOW = 0x08000000
+# The scheduler's hidden console uses the OEM code page; Cyrillic paths must arrive intact.
+_UTF8_OUTPUT = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; "
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,26 @@ def read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def run_hidden(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run that never opens a console window."""
+    kwargs["creationflags"] = kwargs.get("creationflags", 0) | CREATE_NO_WINDOW
+    return subprocess.run(args, **kwargs)
+
+
+def acquire_run_lock(path: Path):
+    """Open handle holding the lock, or None while another check runs."""
+    if msvcrt is None:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
 def write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -158,13 +183,32 @@ class System:
         finally:
             kernel32.CloseHandle(handle)
 
+    def pid_image(self, pid: int) -> str:
+        """Executable path of a running process, "" if it is gone or not accessible."""
+        if not pid or pid <= 0:
+            return ""
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = ctypes.c_ulong(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return ""
+            return buffer.value
+        finally:
+            kernel32.CloseHandle(handle)
+
     def python_processes(self) -> list[dict]:
-        command = (
+        command = _UTF8_OUTPUT + (
             "Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" | "
             "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,"
             "@{n='Created';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"
         )
-        result = subprocess.run(
+        result = run_hidden(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
             text=True,
@@ -179,7 +223,7 @@ class System:
         return data if isinstance(data, list) else [data]
 
     def kill(self, pid: int) -> bool:
-        result = subprocess.run(
+        result = run_hidden(
             ["taskkill.exe", "/F", "/PID", str(int(pid))],
             capture_output=True,
             timeout=COMMAND_TIMEOUT,
@@ -187,7 +231,7 @@ class System:
         return result.returncode == 0
 
     def kill_tree(self, pid: int) -> bool:
-        result = subprocess.run(
+        result = run_hidden(
             ["taskkill.exe", "/T", "/F", "/PID", str(int(pid))],
             capture_output=True,
             timeout=COMMAND_TIMEOUT,
@@ -197,14 +241,14 @@ class System:
     def stop_task(self, spec: BotSpec) -> None:
         """Ends the scheduler task so its wrapper does not start the bot again on its own."""
         if spec.task_name:
-            subprocess.run(["schtasks.exe", "/End", "/TN", spec.task_name], capture_output=True, timeout=COMMAND_TIMEOUT)
+            run_hidden(["schtasks.exe", "/End", "/TN", spec.task_name], capture_output=True, timeout=COMMAND_TIMEOUT)
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
     def launch(self, spec: BotSpec) -> str:
         if spec.task_name:
-            result = subprocess.run(
+            result = run_hidden(
                 ["schtasks.exe", "/Run", "/TN", spec.task_name],
                 capture_output=True,
                 timeout=COMMAND_TIMEOUT,
@@ -227,7 +271,7 @@ class System:
     def git_dirty(self, root: Path) -> bool | None:
         """True if tracked .py files differ from the commit; None if git could not tell."""
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no", "--", "*.py"],
                 capture_output=True,
                 text=True,
@@ -488,6 +532,7 @@ class Watchdog:
                 "detail": info.get("detail", ""),
                 "restart": info.get("restart", ""),
                 "running": bool(find_bot_pids(spec, processes)),
+                "supervised": self._supervised(spec),
                 "started_at": started.isoformat() if started else None,
                 "commit": self._commit(spec, started),
                 "last_restart": self.state["last_restart"].get(spec.key),
@@ -498,6 +543,19 @@ class Watchdog:
                 write_json_atomic(spec.data / STATUS_FILE, payload)
             except OSError as exc:
                 self.out(f"{spec.key}: статус не записан ({type(exc).__name__})")
+
+    def _supervised(self, spec: BotSpec) -> bool | None:
+        """Is the restart wrapper (hunter-supervisor.ps1) alive? None when it never reported."""
+        wrapper = read_json(spec.data / WRAPPER_STATUS)
+        if not wrapper:
+            return None
+        pid = int(wrapper.get("wrapper_pid") or 0)
+        if wrapper.get("state") not in ("running", "backoff") or not pid:
+            return False
+        image = getattr(self.system, "pid_image", None)
+        if image is None:
+            return self.system.pid_alive(pid)
+        return Path(image(pid) or "x").name.lower() == "powershell.exe"
 
     def _commit(self, spec: BotSpec, started: datetime | None) -> dict | None:
         head = read_commit(spec.root)
@@ -1052,6 +1110,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError):
         pass
+    lock = acquire_run_lock(Path(args.state).with_name("watchdog.lock"))
+    if lock is None and msvcrt is not None:
+        print(f"{utc_now().astimezone(MSK):%Y-%m-%d %H:%M:%S%z} другая проверка сторожа ещё идёт, пропускаю")
+        return 0
     order_root = Path(args.order_root).resolve()
     token, chat_ids, order_db = load_order_settings(order_root)
     if args.offline:

@@ -12,7 +12,7 @@ class RunControl:
 
     def pause(self) -> str:
         self.paused = True
-        return "Автоматические прогоны на паузе. /run_now по-прежнему запускает Kwork."
+        return "Автоматические прогоны на паузе. /search по-прежнему запускает Kwork."
 
     def resume(self) -> str:
         self.paused = False

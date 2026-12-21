@@ -1,4 +1,7 @@
-"""Read-only replay of green matches on rated orders and of red-word rejections."""
+"""Read-only replay of green matches on rated orders and of red-word rejections.
+
+Shown as the «🔎 Аудит» tab of /stats. The whole list is returned; the tab trims long text.
+"""
 
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
@@ -25,7 +28,6 @@ SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 RED_RECENT = timedelta(days=14)
 RED_KINDS = {"title_dynamic": "заголовок", "builtin": "встроенное"}
-PAGE = 30
 
 
 def word_groups(words) -> dict[str, tuple[str, ...]]:
@@ -84,9 +86,36 @@ def _stamp(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="seconds")
 
 
-def red_audit(storage: SeenStorage, page: int = 1, *, now: datetime | None = None) -> str:
+def _green_lines(storage: SeenStorage) -> list[str]:
+    extra = storage.dynamic_green_words()
+    groups = word_groups([*GREEN_WEIGHTS, *extra])
+    counts = {members: Counter() for members in groups.values()}
+    votes = storage.feedback_since("")
+    if not votes:
+        return ["Зелёные слова: пока нет оценённых заказов."]
+    missing = 0
+    for vote in votes:
+        hits = {groups[word] for word, _ in _green_hits(vote["title"], vote["description"], extra_green=extra)}
+        if not hits:
+            missing += 1
+        for members in hits:
+            counts[members]["relevant" if vote["verdict"] == "maybe" else vote["verdict"]] += 1
+    keys = sorted(counts, key=lambda m: (-sum(counts[m].values()), m[0]))
+    lines = [
+        f"Зелёные слова сейчас • {len(votes)} оценённых заказов за всё время. Без совпадений: {missing}.",
+        "Синонимы и формы считаются одной группой.",
+        "Слово (синонимы): 👍 / 👎 · доля 👍",
+    ]
+    for members in keys:
+        good, junk = counts[members]["relevant"], counts[members]["junk"]
+        rate = f"{good / (good + junk):.0%}" if good + junk else "—"
+        lines.append(f"{_label(members)}: {good} / {junk} · {rate}")
+    return lines
+
+
+def _red_lines(storage: SeenStorage, now: datetime) -> list[str]:
     rows = _red_rejections(storage)
-    since = _stamp((now or datetime.now(UTC)) - RED_RECENT)
+    since = _stamp(now - RED_RECENT)
     total, recent, kinds = Counter(), Counter(), {}
     for row in rows:
         word = str(row["word"])
@@ -97,93 +126,18 @@ def red_audit(storage: SeenStorage, page: int = 1, *, now: datetime | None = Non
         total.setdefault(str(word), 0)
         kinds.setdefault(str(word), "title_dynamic")
     if not total:
-        return "Отказов по красным словам пока не записано."
+        return ["Отказов по красным словам пока не записано."]
     words = sorted(total, key=lambda w: (-total[w], -recent[w], w))
-    pages = (len(words) + PAGE - 1) // PAGE
-    if not 1 <= page <= pages:
-        return f"Страница от 1 до {pages}: /filter_audit red 1"
     lines = [
         f"Красные слова • отказов записано: {len(rows)}, за 14 дней: {sum(recent.values())}.",
         "Слово [вид]: всего · за 14 дней",
     ]
-    for word in words[PAGE * (page - 1) : PAGE * page]:
+    for word in words:
         kind = RED_KINDS.get(kinds.get(word, ""), kinds.get(word) or "?")
         lines.append(f"{word} [{kind}]: {total[word]} · {recent[word]}")
-    lines.append(f"Стр. {page}/{pages}. Заголовки: /filter_audit слово")
-    if page < pages:
-        lines.append(f"Далее: /filter_audit red {page + 1}")
-    return "\n".join(lines)
+    return lines
 
 
-def _red_detail(storage: SeenStorage, argument: str) -> str | None:
-    wanted = argument.casefold()
-    rows = [row for row in _red_rejections(storage) if str(row["word"]).casefold() == wanted]
-    known = {str(word).casefold() for word in _rows(storage.dynamic_red_words())}
-    if not rows and wanted not in known:
-        return None
-    rows.sort(key=lambda row: str(row.get("rejected_at") or ""), reverse=True)
-    kind = RED_KINDS.get(str(rows[0].get("kind") or ""), "?") if rows else RED_KINDS["title_dynamic"]
-    lines = [f"Красное «{argument}» [{kind}]: отказов {len(rows)}. Последние до 15:"]
-    lines.extend(
-        f"⛔ {str(row.get('rejected_at') or '')[:10]} {' '.join(str(row.get('title') or '').split())[:100]}"
-        for row in rows[:15]
-    )
-    return "\n".join(lines)
-
-
-def filter_audit(storage: SeenStorage, argument: str = "", *, now: datetime | None = None) -> str:
-    parts = argument.split()
-    if parts and parts[0].casefold() in {"red", "красные"}:
-        number = parts[1] if len(parts) > 1 else "1"
-        return red_audit(storage, int(number) if number.isdecimal() and len(number) <= 5 else 0, now=now)
-
-    extra = storage.dynamic_green_words()
-    groups = word_groups([*GREEN_WEIGHTS, *extra])
-    counts = {members: Counter() for members in groups.values()}
-    unique = defaultdict(list)
-    votes = storage.feedback_since("")
-    missing = 0
-    for vote in votes:
-        hits = {groups[word] for word, _ in _green_hits(vote["title"], vote["description"], extra_green=extra)}
-        if not hits:
-            missing += 1
-        for members in hits:
-            counts[members][vote["verdict"]] += 1
-            if len(hits) == 1:
-                mark = "👍" if vote["verdict"] == "relevant" else "👎"
-                unique[members].append(f"{mark} {' '.join(vote['title'].split())[:100]}")
-
-    keys = sorted(counts, key=lambda m: (-sum(counts[m].values()), m[0]))
-    if argument and not argument.isdecimal():
-        term = next((groups[w] for w in groups if w.casefold() == argument.casefold()), None)
-        if term is None:
-            red = _red_detail(storage, argument.strip())
-            if red is not None:
-                return red
-            return "Слова нет в зелёном списке и среди красных отказов. Список: /filter_audit"
-        if not votes:
-            return "Пока нет оценённых заказов."
-        rows = unique[term]
-        return "\n".join([f"Только «{_label(term)}»: {len(rows)}. Последние до 15:", *rows[-15:][::-1]])
-
-    if not votes:
-        return "Пока нет оценённых заказов. Красные слова: /filter_audit red"
-    page = int(argument) if argument and len(argument) <= 5 else 1
-    pages = (len(keys) + PAGE - 1) // PAGE
-    if not 1 <= page <= pages:
-        return f"Страница от 1 до {pages}: /filter_audit 1"
-    red_rows = _red_rejections(storage)
-    lines = [
-        f"Зелёные слова сейчас • {len(votes)} оценённых заказов за всё время. Без совпадений: {missing}.",
-        "Синонимы и формы считаются одной группой.",
-        "Слово (синонимы): 👍 / 👎 · доля 👍 · единственное зелёное совпадение",
-    ]
-    for members in keys[PAGE * (page - 1) : PAGE * page]:
-        good, junk = counts[members]["relevant"], counts[members]["junk"]
-        rate = f"{good / (good + junk):.0%}" if good + junk else "—"
-        lines.append(f"{_label(members)}: {good} / {junk} · {rate} · {len(unique[members])}")
-    lines.append(f"Стр. {page}/{pages}. Заголовки: /filter_audit слово")
-    if page < pages:
-        lines.append(f"Далее: /filter_audit {page + 1}")
-    lines.append(f"Красные слова (отказов записано: {len(red_rows)}): /filter_audit red")
-    return "\n".join(lines)
+def filter_audit(storage: SeenStorage, *, now: datetime | None = None) -> str:
+    moment = now or datetime.now(UTC)
+    return "\n".join([*_green_lines(storage), "", *_red_lines(storage, moment)])

@@ -181,6 +181,12 @@ class SeenStorage:
                     description TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS order_feedback_reasons (
+                    order_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    PRIMARY KEY (order_id, reason)
+                );
+
                 CREATE TABLE IF NOT EXISTS order_blacklist (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     pattern TEXT NOT NULL UNIQUE,
@@ -381,6 +387,21 @@ class SeenStorage:
                 ),
             )
             conn.commit()
+
+    def quick_check(self) -> str:
+        """Read-only PRAGMA quick_check for /health: returns «ok» or the first problem found."""
+        uri = Path(self._db_path).resolve().as_uri() + "?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        except sqlite3.Error as error:
+            return f"не открывается: {type(error).__name__}"
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+        except sqlite3.Error as error:
+            return f"ошибка проверки: {type(error).__name__}"
+        finally:
+            conn.close()
+        return "ok" if row and row[0] == "ok" else f"проблема: {row[0] if row else 'нет ответа'}"
 
     def read_stats(self) -> dict[str, int]:
         with self._connect() as conn:
@@ -746,28 +767,57 @@ class SeenStorage:
                 """,
                 (order_id, verdict, reason, created_at, user_id, username, price_rub, title, description),
             )
+            conn.execute("DELETE FROM order_feedback_reasons WHERE order_id = ?", (order_id,))
+            if reason:
+                conn.execute(
+                    "INSERT INTO order_feedback_reasons (order_id, reason) VALUES (?, ?)", (order_id, reason)
+                )
             conn.commit()
 
     def set_feedback_reason(self, order_id: str, reason: str) -> bool:
+        return self.set_feedback_reasons(order_id, "junk", [reason])
+
+    def set_feedback_reasons(self, order_id: str, verdict: str, reasons: list[str]) -> bool:
+        """Replace the reasons of a rating with this verdict; order_feedback.reason keeps the first one."""
         with self._connect() as conn:
             cursor = conn.execute(
-                """
-                UPDATE order_feedback
-                SET reason = ?
-                WHERE order_id = ? AND verdict = 'junk'
-                """,
-                (reason, order_id),
+                "UPDATE order_feedback SET reason = ? WHERE order_id = ? AND verdict = ?",
+                (reasons[0] if reasons else None, order_id, verdict),
             )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute("DELETE FROM order_feedback_reasons WHERE order_id = ?", (order_id,))
+            conn.executemany(
+                "INSERT OR IGNORE INTO order_feedback_reasons (order_id, reason) VALUES (?, ?)",
+                [(order_id, reason) for reason in reasons],
+            )
+            conn.commit()
+            return True
+
+    def delete_feedback(self, order_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM order_feedback WHERE order_id = ?", (order_id,))
+            conn.execute("DELETE FROM order_feedback_reasons WHERE order_id = ?", (order_id,))
             conn.commit()
             return cursor.rowcount == 1
 
     def feedback_since(self, since_iso: str) -> list[dict]:
+        """Ratings with a `reasons` list; ratings older than multi-select fall back to their single reason."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM order_feedback WHERE created_at >= ? ORDER BY created_at",
                 (since_iso,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            pairs = conn.execute("SELECT order_id, reason FROM order_feedback_reasons ORDER BY rowid").fetchall()
+        by_order: dict[str, list[str]] = {}
+        for pair in pairs:
+            by_order.setdefault(str(pair["order_id"]), []).append(str(pair["reason"]))
+        votes = []
+        for row in rows:
+            vote = dict(row)
+            vote["reasons"] = by_order.get(str(vote["order_id"])) or ([vote["reason"]] if vote["reason"] else [])
+            votes.append(vote)
+        return votes
 
     def penalized_user_ids(self, since_iso: str, minimum: int) -> set[int]:
         with self._connect() as conn:
@@ -812,12 +862,19 @@ class SeenStorage:
             conn.commit()
         return True
 
-    def blacklist_patterns(self) -> list[str]:
+    def blacklist_entries(self) -> list[tuple[str, str]]:
+        """Raw (pattern, source) pairs, sorted like the list shown to the owner."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT pattern, source FROM order_blacklist ORDER BY pattern COLLATE NOCASE"
             ).fetchall()
-        return [f"{row['pattern']} ({'вручную' if row['source'] == 'manual' else 'из фидбэка'})" for row in rows]
+        return [(str(row["pattern"]), str(row["source"])) for row in rows]
+
+    def blacklist_patterns(self) -> list[str]:
+        return [
+            f"{pattern} ({'вручную' if source == 'manual' else 'из фидбэка'})"
+            for pattern, source in self.blacklist_entries()
+        ]
 
     def blacklist_needles(self) -> tuple[str, ...]:
         with self._connect() as conn:

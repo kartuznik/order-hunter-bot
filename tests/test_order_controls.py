@@ -21,11 +21,16 @@ from bot.kwork_filter import (
 )
 from bot.config import GREEN_WEIGHTS
 from bot.models import OrderCard
-from bot.owner_commands import OwnerCommands, callback_key, order_keyboard, reason_keyboard
+from bot.owner_commands import OwnerCommands, callback_key, format_parked, multi_reason_keyboard, order_keyboard
 from bot.run_control import RunControl
-from bot.suggestions import refresh_suggestions
+from bot.suggestions import refresh_suggestions, suggestion_lines
 
 NOW = datetime(2026, 10, 20, 9, 0, tzinfo=UTC)
+
+
+def _suggestions(storage: SeenStorage) -> str:
+    lines = suggestion_lines(storage)
+    return "\n".join(text for _suggestion_id, text in lines) or "Предложений нет."
 
 
 def _storage(tmp_path: Path) -> SeenStorage:
@@ -84,8 +89,6 @@ def test_daily_refresh_survives_restart_and_command_refreshes(tmp_path, monkeypa
     commands.refresh_daily(NOW + timedelta(hours=1))
     commands.refresh_daily(NOW + timedelta(days=1))
     assert calls == [NOW, NOW + timedelta(days=1)]
-    assert commands.suggestion_markups() == []
-    assert len(calls) == 3
 
 
 def test_username_comes_from_project_payload() -> None:
@@ -188,8 +191,9 @@ def test_feedback_reason_stats_and_callback_limit(tmp_path: Path) -> None:
     card = _card("Python бот", external_id="15", username="bad_buyer", user_id=4, price="7000")
     key = _remember(storage, card)
     answer, markup = commands.handle_callback(f"fb:j:{key}", now=NOW)
-    assert answer == "Отмечено: мусор."
+    assert answer.startswith("Отмечено: мусор.")
     assert markup is not None
+    # Reason buttons of cards sent before the multi-select still work.
     answer, restored = commands.handle_callback(f"fb:n:b:{key}", now=NOW)
     assert answer == "Причина: низкий бюджет."
     assert restored is not None
@@ -197,7 +201,8 @@ def test_feedback_reason_stats_and_callback_limit(tmp_path: Path) -> None:
     assert "релевантных: 0%" in stats
     assert "низкий бюджет: 1" in stats
     assert "bad_buyer: 1" in stats
-    for keyboard in (order_keyboard(card), reason_keyboard(key, card.link)):
+    for keyboard in (order_keyboard(card), multi_reason_keyboard("fbj:", key, 0xFF),
+                     multi_reason_keyboard("fbm:", key, 0x3F)):
         for row in keyboard.inline_keyboard:
             for button in row:
                 if button.callback_data:
@@ -207,29 +212,29 @@ def test_feedback_reason_stats_and_callback_limit(tmp_path: Path) -> None:
 def test_blacklist_commands_match_username(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     commands = _commands(storage)
-    assert commands.blacklist("/blacklist add Bad", now=NOW) == "Паттерн добавлен."
-    assert commands.blacklist("/blacklist add bad", now=NOW) == "Такой паттерн уже есть."
-    listed = commands.blacklist("/blacklist list")
-    assert "Bad (вручную)" in listed
+    assert commands.blacklist("add Bad", now=NOW) == "Паттерн добавлен."
+    assert commands.blacklist("add bad", now=NOW) == "Такой паттерн уже есть."
+    assert storage.blacklist_patterns() == ["Bad (вручную)"]
     decision = decide_card(
         _card("Python бот", username="bad_buyer"),
         title_repeat=False,
         blacklist_patterns=storage.blacklist_needles(),
     )
     assert decision.reason == REASON_BLACKLIST
-    assert commands.blacklist("/blacklist remove bad") == "Паттерн удалён."
-    assert commands.blacklist("/blacklist list") == "Блэклист пуст."
+    assert commands.blacklist("remove bad") == "Паттерн удалён."
+    assert storage.blacklist_entries() == []
+    assert commands.blacklist("list") == "Формат: /filters blacklist add текст или /filters blacklist remove текст."
 
 
 def test_parked_list_and_clear(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     commands = _commands(storage)
     storage.park_order(order_id="15", title="Python api", price="5000", score=2, now=NOW, days=7)
-    text = commands.parked(now=NOW)
+    text = format_parked(storage, now=NOW)
     assert "#15 Python api — 5000 ₽, балл 2" in text
     assert (NOW + timedelta(days=7)).isoformat(timespec="seconds") in text
     assert commands.parked_clear() == "Парковка очищена: 1."
-    assert commands.parked(now=NOW) == "Парковка пуста."
+    assert format_parked(storage, now=NOW) == "Парковка пуста."
 
 
 def test_budget_suggestion_waits_for_accept(tmp_path: Path) -> None:
@@ -240,7 +245,7 @@ def test_budget_suggestion_waits_for_accept(tmp_path: Path) -> None:
         key = _remember(storage, card)
         commands.handle_callback(f"fb:j:{key}", now=NOW)
         commands.handle_callback(f"fb:n:b:{key}", now=NOW)
-    assert "поднять порог бюджета до 9000" in commands.suggestions()
+    assert "поднять порог бюджета до 9000" in _suggestions(storage)
     assert storage.budget_override() is None
     assert decide_card(_card("Python бот", price="8000"), title_repeat=False).reason == REASON_ACCEPT
     applied = commands.handle_callback("sg:a:1", now=NOW)[0]
@@ -270,12 +275,12 @@ def test_stack_suggestion_ignores_green_words_and_relevant_votes(tmp_path: Path)
         key = _remember(storage, card)
         commands.handle_callback(f"fb:j:{key}", now=NOW)
         commands.handle_callback(f"fb:n:t:{key}", now=NOW)
-    assert "«битрикс»" in commands.suggestions()
-    assert "python" not in commands.suggestions()
+    assert "«битрикс»" in _suggestions(storage)
+    assert "python" not in _suggestions(storage)
     liked = _card("Нужен битрикс и python бот", external_id="9")
     liked_key = _remember(storage, liked)
     commands.handle_callback(f"fb:r:{liked_key}", now=NOW)
-    assert commands.suggestions() == "Предложений нет."
+    assert _suggestions(storage) == "Предложений нет."
 
 
 def test_declined_suggestion_stays_quiet_for_thirty_days(tmp_path: Path) -> None:

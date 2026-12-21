@@ -42,4 +42,4 @@ venv/bin/python scripts/manual_token_update.py 'TOKEN_FROM_RESPONSE'
 
 Скрипт записывает `KWORK_TOKEN` и `KWORK_TOKEN_UPDATED_AT` в `.env`, снимает метки отказа и предупреждения и перезапускает `order-hunter-bot.service`. Значение токена он не печатает. Число `expired` датой не записывается: срок считается от `KWORK_TOKEN_UPDATED_AT`.
 
-Команда `/kwork_token_status` в Telegram показывает, задан ли токен, его длину, дату записи и был ли отказ `/projects`. Сам токен команда не показывает.
+Команда `/health` в Telegram показывает, задан ли токен, его длину, дату записи и был ли отказ `/projects`. Сам токен команда не показывает.

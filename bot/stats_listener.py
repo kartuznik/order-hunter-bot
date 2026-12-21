@@ -6,35 +6,81 @@ import logging
 from datetime import UTC, datetime
 
 from aiogram import Bot
-from aiogram.types import CallbackQuery
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+)
 
+from bot import panels
 from bot.config import Settings
 from bot.database import SeenStorage
-from bot.filter_audit import filter_audit
-from bot.kwork_api import NOTICE_AUTH
-from bot.kwork_token import render_token_status
 from bot.owner_commands import OwnerCommands, command_name, restart_keyboard
 from bot.restart_requests import MENU_TEXT as RESTART_MENU_TEXT
 from bot.restart_requests import RESTART_PREFIX, STATUS_CODE
-
-STATUS_CALLBACK = f"{RESTART_PREFIX}{STATUS_CODE}"
 from bot.selection_marks import handle_mark
 
 logger = logging.getLogger("order_hunter.stats_listener")
 
+STATUS_CALLBACK = f"{RESTART_PREFIX}{STATUS_CODE}"
 POLL_BACKOFF_FIRST = 5
 POLL_BACKOFF_MAX = 300
 
+COMMAND_MENU = (
+    ("search", "Запустить поиск Kwork сейчас"),
+    ("pause", "Пауза и продолжение автопрогонов"),
+    ("stats", "Прогоны, оценки, отказы, аудит"),
+    ("filters", "Предложения, блэклист, парковка"),
+    ("health", "Состояние бота, Kwork-токен, база"),
+    ("restart", "Перезапуск и статус бота"),
+    ("help", "Список команд"),
+)
+BOT_COMMANDS = [BotCommand(command=name, description=text) for name, text in COMMAND_MENU]
+HELP_TEXT = "\n".join(
+    [
+        "Команды Order Hunter:",
+        "/search — запустить поиск Kwork сейчас",
+        "/pause — пауза и продолжение автопрогонов (кнопка)",
+        "/stats — прогоны, оценки, отказы, аудит (вкладки)",
+        "/filters — предложения, блэклист, парковка (вкладки)",
+        "/filters blacklist add текст — добавить в блэклист",
+        "/filters blacklist remove текст — убрать из блэклиста",
+        "/health — состояние бота, Kwork-токен, база, Telegram, супервизор",
+        "/restart — перезапуск и статус бота",
+        "/help — этот список",
+    ]
+)
 
-def _render_stats_text(stats: dict[str, int]) -> str:
-    return (
-        "📊 Order Hunter stats\n"
-        f"seen_total: {stats['total_seen']}\n"
-        f"passed_filter: {stats['total_filtered']}\n"
-        f"blocked_by_negative: {stats['total_blocked_negative']}\n"
-        f"rejected_by_and_logic: {stats['total_rejected_and']}\n"
-        f"sent_notifications: {stats['total_notified']}"
-    )
+
+async def _sleep_or_stop(stop_event: asyncio.Event, delay: float) -> None:
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+
+
+async def register_commands(bot: Bot, stop_event: asyncio.Event) -> None:
+    """Publish the command menu for both scopes; retries until Telegram accepts it."""
+    delay = POLL_BACKOFF_FIRST
+    while not stop_event.is_set():
+        try:
+            await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeDefault())
+            await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeAllPrivateChats())
+        except Exception as error:
+            logger.warning("Setting Telegram commands failed: %s; retry in %ss", type(error).__name__, delay)
+            await _sleep_or_stop(stop_event, delay)
+            delay = min(POLL_BACKOFF_MAX, delay * 2)
+            continue
+        logger.info("Telegram command menu set: %s commands in both scopes", len(BOT_COMMANDS))
+        return
+
+
+async def _telegram_state(bot: Bot) -> str:
+    try:
+        await bot.get_me()
+    except Exception as error:
+        return f"недоступен ({type(error).__name__})"
+    return "доступен"
 
 
 async def run_stats_listener(
@@ -49,6 +95,7 @@ async def run_stats_listener(
         return
 
     bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
+    registration = asyncio.create_task(register_commands(bot, stop_event))
     offset: int | None = None
     delay = POLL_BACKOFF_FIRST
     connected = False
@@ -63,10 +110,7 @@ async def run_stats_listener(
             except Exception as error:
                 logger.warning("Stats listener polling error: %s; retry in %ss", type(error).__name__, delay)
                 connected = False
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
-                except asyncio.TimeoutError:
-                    pass
+                await _sleep_or_stop(stop_event, delay)
                 delay = min(POLL_BACKOFF_MAX, delay * 2)
                 continue
             delay = POLL_BACKOFF_FIRST
@@ -81,6 +125,9 @@ async def run_stats_listener(
                 except Exception as error:
                     logger.warning("Owner update %s failed: %s", upd.update_id, type(error).__name__)
     finally:
+        registration.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await registration
         await bot.session.close()
 
 
@@ -91,11 +138,7 @@ async def _handle_update(bot: Bot, settings: Settings, storage: SeenStorage, com
     message = upd.message
     if message is None or not message.text:
         return
-    parts = message.text.split(maxsplit=1)
-    if not parts:
-        return
-    token = parts[0].split("@", 1)[0].lower()
-    name = token if token == "/filter_audit" else command_name(message.text)
+    name = command_name(message.text)
     if name is None:
         return
     chat_id = message.chat.id
@@ -103,60 +146,46 @@ async def _handle_update(bot: Bot, settings: Settings, storage: SeenStorage, com
         with contextlib.suppress(Exception):
             await bot.send_message(chat_id=chat_id, text="Недостаточно прав.")
         return
+    now = datetime.now(tz=UTC)
     if name == "/restart":
         await bot.send_message(chat_id=chat_id, text=RESTART_MENU_TEXT, reply_markup=restart_keyboard())
         return
-    if name == "/suggestions":
-        markups = commands.suggestion_markups()
-        if not markups:
-            await bot.send_message(chat_id=chat_id, text="Предложений нет.")
-        for suggestion_text, markup in markups:
-            await bot.send_message(chat_id=chat_id, text=suggestion_text, reply_markup=markup)
+    if name == "/help":
+        await bot.send_message(chat_id=chat_id, text=HELP_TEXT)
         return
-    text = await _command_text(name, message.text, settings, storage, commands)
-    if text:
-        await bot.send_message(chat_id=chat_id, text=text)
-
-
-async def _command_text(
-    name: str,
-    text: str,
-    settings: Settings,
-    storage: SeenStorage,
-    commands: OwnerCommands,
-) -> str:
-    if name == "/stats":
-        return _render_stats_text(storage.read_stats())
-    if name == "/kwork_token_status":
-        return render_token_status(
-            token=settings.kwork_token,
-            updated_raw=settings.KWORK_TOKEN_UPDATED_AT,
-            now=datetime.now(tz=UTC),
-            warn_days=settings.KWORK_TOKEN_WARN_DAYS,
-            auth_failed=storage.get_notice(NOTICE_AUTH) == "sent",
-        )
-    if name == "/run_now":
-        return await commands.run_now()
-    if name == "/run_stats":
-        return commands.run_stats()
+    if name == "/search":
+        await bot.send_message(chat_id=chat_id, text=await commands.run_now())
+        return
     if name == "/pause":
-        return commands.pause()
-    if name == "/resume":
-        return commands.resume()
-    if name == "/feedback_stats":
-        return commands.feedback_stats()
-    if name == "/filter_audit":
-        parts = text.split(maxsplit=1)
-        return await asyncio.to_thread(filter_audit, storage, parts[1].strip() if len(parts) > 1 else "")
-    if name == "/blacklist":
-        return commands.blacklist(text)
-    if name == "/parked":
-        return commands.parked()
-    if name == "/parked_clear":
-        return commands.parked_clear()
-    if name == "/rejected_stats":
-        return commands.rejected_stats()
-    return ""
+        text, markup = panels.pause_page(commands.run_control.paused)
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+        return
+    if name == "/stats":
+        view = panels.page("s", "r", storage=storage, commands=commands, now=now)
+        await bot.send_message(chat_id=chat_id, text=view.text, reply_markup=view.markup)
+        return
+    if name == "/filters":
+        parts = message.text.split(maxsplit=1)
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if argument:
+            if argument.lower().startswith("blacklist"):
+                reply = commands.blacklist(argument[len("blacklist") :], now=now)
+            else:
+                reply = "Вкладки открываются кнопками под /filters. Блэклист: /filters blacklist add|remove текст."
+            await bot.send_message(chat_id=chat_id, text=reply)
+            return
+        view = panels.page("f", "s", storage=storage, commands=commands, now=now)
+        await bot.send_message(chat_id=chat_id, text=view.text, reply_markup=view.markup)
+        return
+    if name == "/health":
+        text = panels.health_text(
+            storage=storage,
+            settings=settings,
+            commands=commands,
+            now=now,
+            telegram=await _telegram_state(bot),
+        )
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=panels.health_markup())
 
 
 async def _handle_callback(bot: Bot, settings: Settings, commands: OwnerCommands, query: CallbackQuery) -> None:
@@ -166,14 +195,24 @@ async def _handle_callback(bot: Bot, settings: Settings, commands: OwnerCommands
         with contextlib.suppress(Exception):
             await bot.answer_callback_query(query.id, text="Недостаточно прав.")
         return
-    if (query.data or "") == STATUS_CALLBACK:
+    data = query.data or ""
+    if data == STATUS_CALLBACK:
         with contextlib.suppress(Exception):
             await bot.answer_callback_query(query.id)
         with contextlib.suppress(Exception):
             await bot.send_message(chat_id=chat_id, text=commands.status())
         return
-    selection = handle_mark(query.data or "")
-    answer, markup = selection if selection is not None else commands.handle_callback(query.data or "")
+    if data.startswith("tab:"):
+        await _tab_callback(bot, commands, query, chat_id)
+        return
+    if data.startswith("pz:"):
+        await _pause_callback(bot, commands, query, chat_id)
+        return
+    if data == "hlt:r":
+        await _health_callback(bot, settings, commands, query, chat_id)
+        return
+    selection = handle_mark(data)
+    answer, markup = selection if selection is not None else commands.handle_callback(data)
     with contextlib.suppress(Exception):
         await bot.answer_callback_query(query.id, text=answer[:180])
     if markup is not None and message is not None:
@@ -183,3 +222,74 @@ async def _handle_callback(bot: Bot, settings: Settings, commands: OwnerCommands
                 message_id=message.message_id,
                 reply_markup=markup,
             )
+
+
+async def _tab_callback(bot: Bot, commands: OwnerCommands, query: CallbackQuery, chat_id: int) -> None:
+    message = query.message
+    if message is None:
+        return
+    data = query.data or ""
+    now = datetime.now(tz=UTC)
+    storage = commands.storage
+    if data.startswith("tab:full:"):
+        parts = data.split(":")
+        if len(parts) != 4 or not panels.valid_tab(parts[2], parts[3]):
+            with contextlib.suppress(Exception):
+                await bot.answer_callback_query(query.id, text="Кнопка устарела.")
+            return
+        view = panels.page(parts[2], parts[3], storage=storage, commands=commands, now=now)
+        with contextlib.suppress(Exception):
+            await bot.answer_callback_query(query.id, text="Отправляю продолжение.")
+        for chunk in view.rest:
+            await bot.send_message(chat_id=chat_id, text=chunk)
+        return
+    toast, target = panels.apply_action(data, storage=storage, commands=commands, now=now)
+    with contextlib.suppress(Exception):
+        await bot.answer_callback_query(query.id, text=toast[:180] or None)
+    if target is None:
+        return
+    scope, tab, confirm = target
+    view = panels.page(scope, tab, storage=storage, commands=commands, now=now, confirm=confirm)
+    with contextlib.suppress(Exception):
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message.message_id,
+            text=view.text,
+            reply_markup=view.markup,
+        )
+
+
+async def _pause_callback(bot: Bot, commands: OwnerCommands, query: CallbackQuery, chat_id: int) -> None:
+    message = query.message
+    if message is None:
+        return
+    toast = commands.resume() if commands.run_control.paused else commands.pause()
+    text, markup = panels.pause_page(commands.run_control.paused)
+    with contextlib.suppress(Exception):
+        await bot.answer_callback_query(query.id, text=toast[:180])
+    with contextlib.suppress(Exception):
+        await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id, text=text, reply_markup=markup)
+
+
+async def _health_callback(
+    bot: Bot,
+    settings: Settings,
+    commands: OwnerCommands,
+    query: CallbackQuery,
+    chat_id: int,
+) -> None:
+    message = query.message
+    if message is None:
+        return
+    text = panels.health_text(
+        storage=commands.storage,
+        settings=settings,
+        commands=commands,
+        now=datetime.now(tz=UTC),
+        telegram=await _telegram_state(bot),
+    )
+    markup: InlineKeyboardMarkup = panels.health_markup()
+    with contextlib.suppress(Exception):
+        await bot.answer_callback_query(query.id)
+    with contextlib.suppress(Exception):
+        await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id, text=text, reply_markup=markup)

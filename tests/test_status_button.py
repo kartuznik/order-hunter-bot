@@ -77,6 +77,20 @@ def test_status_text_from_order_bot(tmp_path):
     assert "• запущен: 20.12 17:36 МСК" in text
     assert "• коммит: def5678 (ветка feature/x) — код изменён после запуска, бот работает на прежней версии" in text
     assert "причина: запрос из Telegram" in text
+    assert "без супервизора" not in text
+
+
+def test_status_warns_when_bot_runs_without_supervisor(tmp_path):
+    _write_status(tmp_path, tmp_path / "vacancy")
+    payload = json.loads((tmp_path / STATUS_FILE).read_text(encoding="utf-8"))
+    payload["bots"]["order"]["supervised"] = False
+    payload["bots"]["vacancy"]["supervised"] = False
+    (tmp_path / STATUS_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    text = status_text(tmp_path, "order", now=NOW)
+    warning = "• ⚠️ работает без супервизора: если бот упадёт, его поднимет только сторож (до 5 минут)"
+    assert text.count(warning) == 1
+    order_part = text.split("Бот заказов:")[1]
+    assert warning in order_part
 
 
 def test_status_button_sends_message_to_owner(tmp_path):
